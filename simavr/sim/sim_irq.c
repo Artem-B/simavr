@@ -22,6 +22,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#define SIM_IRQ_IMPL
 #include "sim_avr.h"
 
 // internal structure for a hook, never seen by the notify procs
@@ -202,6 +203,53 @@ avr_irq_unregister_notify(
 }
 
 void
+_avr_raise_irq_float_hooks(
+		avr_irq_t * irq,
+		uint32_t output,
+		int floating)
+{
+	avr_irq_hook_t *hook = irq->hook;
+	while (hook) {
+		avr_irq_hook_t * next = hook->next;
+			// prevents reentrance / endless calling loops
+		if (hook->busy == 0) {
+			hook->busy++;
+			if (hook->notify) {
+				hook->notify(irq, output, hook->param);
+				if (irq->flags & IRQ_FLAG_NTF_STOP) {
+					irq->flags &= ~IRQ_FLAG_NTF_STOP;
+					hook->busy--;
+					return; // Stop immediately, leaving irq->value untouched
+				}
+			}
+			if (hook->chain) {
+				avr_irq_t * c = hook->chain;
+				uint8_t cf = c->flags;
+				if (!(cf & IRQ_FLAG_STRONG)) {
+					uint32_t co = (cf & IRQ_FLAG_NOT) ? !output : output;
+					if (!(c->value == co && (cf & IRQ_FLAG_FILTERED) && !(cf & IRQ_FLAG_INIT))) {
+						cf &= ~(IRQ_FLAG_INIT | IRQ_FLAG_FLOATING);
+						if (floating)
+							cf |= IRQ_FLAG_FLOATING;
+						c->flags = cf;
+						if (c->hook)
+							_avr_raise_irq_float_hooks(c, co, floating);
+						else
+							c->value = co;
+					}
+				}
+			}
+			hook->busy--;
+		}
+		hook = next;
+	}
+	// the value is set after the callbacks are called, so the callbacks
+	// can themselves compare for old/new values between their parameter
+	// they are passed (new value) and the previous irq->value
+	irq->value = output;
+}
+
+void
 avr_raise_irq_float(
 		avr_irq_t * irq,
 		uint32_t value,
@@ -219,30 +267,10 @@ avr_raise_irq_float(
 	irq->flags &= ~(IRQ_FLAG_INIT | IRQ_FLAG_FLOATING);
 	if (floating)
 		irq->flags |= IRQ_FLAG_FLOATING;
-	avr_irq_hook_t *hook = irq->hook;
-	while (hook) {
-		avr_irq_hook_t * next = hook->next;
-			// prevents reentrance / endless calling loops
-		if (hook->busy == 0) {
-			hook->busy++;
-			if (hook->notify) {
-				hook->notify(irq, output,  hook->param);
-				if (irq->flags & IRQ_FLAG_NTF_STOP) {
-					irq->flags &= ~IRQ_FLAG_NTF_STOP;
-					hook->busy--;
-					return; //Stop immediately, leaving irq->value untouched
-				}
-			}
-			if (hook->chain)
-				avr_raise_irq_float(hook->chain, output, floating);
-			hook->busy--;
-		}
-		hook = next;
-	}
-	// the value is set after the callbacks are called, so the callbacks
-	// can themselves compare for old/new values between their parameter
-	// they are passed (new value) and the previous irq->value
-	irq->value = output;
+	if (irq->hook)
+		_avr_raise_irq_float_hooks(irq, output, floating);
+	else
+		irq->value = output;
 }
 
 void

@@ -123,6 +123,54 @@ avr_raise_irq_float(
 		avr_irq_t * irq,
 		uint32_t value,
 		int floating);
+
+void
+_avr_raise_irq_float_hooks(
+		avr_irq_t * irq,
+		uint32_t output,
+		int floating);
+
+#ifndef SIM_IRQ_IMPL
+static inline void
+_avr_raise_irq_float_inline(
+		avr_irq_t * irq,
+		uint32_t value,
+		int floating)
+{
+	if (!irq)
+		return;
+	uint8_t flags = irq->flags;
+	if (flags & IRQ_FLAG_STRONG)
+		return;
+	uint32_t output = (flags & IRQ_FLAG_NOT) ? !value : value;
+	if (irq->value == output &&
+			(flags & IRQ_FLAG_FILTERED) && !(flags & IRQ_FLAG_INIT))
+		return;
+	flags &= ~(IRQ_FLAG_INIT | IRQ_FLAG_FLOATING);
+	if (floating)
+		flags |= IRQ_FLAG_FLOATING;
+	irq->flags = flags;
+	if (irq->hook)
+		_avr_raise_irq_float_hooks(irq, output, floating);
+	else
+		irq->value = output;
+}
+
+static inline void
+_avr_raise_irq_inline(
+		avr_irq_t * irq,
+		uint32_t value)
+{
+	if (!irq)
+		return;
+	_avr_raise_irq_float_inline(irq, value, !!(irq->flags & IRQ_FLAG_FLOATING));
+}
+
+#define avr_raise_irq_float(irq, value, floating) \
+	_avr_raise_irq_float_inline((irq), (value), (floating))
+#define avr_raise_irq(irq, value) \
+	_avr_raise_irq_inline((irq), (value))
+#endif
 //! this connects a "source" IRQ to a "destination" IRQ
 void
 avr_connect_irq(

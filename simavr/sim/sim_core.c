@@ -209,7 +209,7 @@ _avr_flash_wrap(
 	return pc % (avr->flashend + 1);
 }
 
-static inline void _call_register_irqs(avr_t * avr, uint16_t addr)
+static void _call_register_irqs(avr_t * avr, uint16_t addr)
 {
 	if (addr >= 32 && addr < MAX_IOs + 32) {
 		avr_io_addr_t io = AVR_DATA_TO_IO(addr);

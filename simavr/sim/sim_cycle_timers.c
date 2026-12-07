@@ -197,12 +197,13 @@ avr_cycle_timer_cancel(
 		if (t->timer == timer && t->param == param) {
 			DETACH(pool->timer, last, t);
 			QUEUE(pool->timer_free, t);
-			break;
+			if (!last)
+				avr_cycle_timer_reset_sleep_run_cycles_limited(avr);
+			return;
 		}
 		last = t;
 		t = t->next;
 	}
-	avr_cycle_timer_reset_sleep_run_cycles_limited(avr);
 }
 
 /*

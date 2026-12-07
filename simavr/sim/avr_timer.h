@@ -91,6 +91,7 @@ typedef struct avr_timer_wgm_t {
 #define AVR_TIMER_EXTCLK_FLAG_REVDIR 0x20	// reverse counting (decrement)
 #define AVR_TIMER_EXTCLK_FLAG_AS2 0x10		// asynchronous external clock chosen
 #define AVR_TIMER_EXTCLK_FLAG_VIRT 0x08		// don't use the input pin, generate clock internally
+#define AVR_TIMER_EXTCLK_FLAG_IRQ  0x04		// external clock pin IRQ notify is connected
 #define AVR_TIMER_EXTCLK_FLAG_EDGE 0x01		// use the rising edge
 
 #define AVR_TIMER_WGM_NORMAL8() { .kind = avr_timer_wgm_normal, .size=8 }

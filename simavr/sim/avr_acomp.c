@@ -94,6 +94,11 @@ avr_schedule_sync_state(
 	struct avr_t * avr,
 	void *param)
 {
+	avr_acomp_t * p = (avr_acomp_t *)param;
+	if (avr_regbit_get(avr, p->disabled))
+		return;
+	if (avr_acomp_get_state(avr, p) == avr_regbit_get(avr, p->aco))
+		return;
 	avr_cycle_timer_register(avr, 1, avr_acomp_sync_state, param);
 }
 
@@ -169,6 +174,32 @@ avr_acomp_register_dependencies(
 }
 
 static void
+avr_acomp_register_mux_dependencies(
+	avr_acomp_t *p)
+{
+	if (p->mux_deps_registered)
+		return;
+	p->mux_deps_registered = 1;
+	avr_acomp_register_dependencies(p, p->pradc);
+	avr_acomp_register_dependencies(p, p->aden);
+	for (int i = 0; i < ARRAY_SIZE(p->mux); ++i) {
+		avr_acomp_register_dependencies(p, p->mux[i]);
+	}
+}
+
+static void
+avr_acomp_acme_changed(
+	struct avr_irq_t * irq,
+	uint32_t value,
+	void * param)
+{
+	avr_acomp_t * p = (avr_acomp_t *)param;
+	if (value)
+		avr_acomp_register_mux_dependencies(p);
+	avr_schedule_sync_state(p->io.avr, param);
+}
+
+static void
 avr_acomp_reset(avr_io_t * port)
 {
 	avr_acomp_t * p = (avr_acomp_t *)port;
@@ -176,24 +207,17 @@ avr_acomp_reset(avr_io_t * port)
 	for (int i = 0; i < ACOMP_IRQ_COUNT; i++)
 		avr_irq_register_notify(p->io.irq + i, avr_acomp_irq_notify, p);
 
-	// register notification for changes of registers comparator does not own
-	// avr_register_io_write is tempting instead, but it requires that the handler
-	// updates the actual memory too. Given this is for the registers this module
-	// does not own, it is tricky to know whether it should write to the actual memory.
-	// E.g., if there is already a native handler for it then it will do the writing
-	// (possibly even omitting some bits etc). IInterefering would probably be wrong.
-	// On the  other hand if there isn't a handler already, then this hadnler would have to,
-	// as otherwise nobody will.
-	// This write notification mechanism should probably need reviewing and fixing
-	// For now using IRQ mechanism, as it is not intrusive
-
-	avr_acomp_register_dependencies(p, p->pradc);
-	avr_acomp_register_dependencies(p, p->aden);
-	avr_acomp_register_dependencies(p, p->acme);
-
-	// mux
-	for (int i = 0; i < ARRAY_SIZE(p->mux); ++i) {
-		avr_acomp_register_dependencies(p, p->mux[i]);
+	// Lazily hook ADMUX/ADCSRA/PRR only when ACME is enabled so ADC-only
+	// firmware avoids per-write iomem IRQ overhead on ADMUX and ADCSRA.
+	if (p->acme.reg) {
+		avr_irq_register_notify(
+					avr_iomem_getirq(p->io.avr, p->acme.reg, NULL, p->acme.bit),
+					avr_acomp_acme_changed,
+					p);
+		if (avr_regbit_get(p->io.avr, p->acme))
+			avr_acomp_register_mux_dependencies(p);
+	} else {
+		avr_acomp_register_mux_dependencies(p);
 	}
 }
 

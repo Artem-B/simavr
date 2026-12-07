@@ -383,17 +383,25 @@ avr_timer_cancel_all_cycle_timers(
 		avr_timer_t *timer,
 		const uint8_t clear_timers)
 {
+	uint8_t had_tov = timer->tov_cycles > 1;
+	uint8_t had_c0 = timer->comp[0].comp_cycles > 0;
+	uint8_t had_c1 = timer->comp[1].comp_cycles > 0;
+	uint8_t had_c2 = timer->comp[2].comp_cycles > 0;
+
 	if(clear_timers) {
 		for (int compi = 0; compi < AVR_TIMER_COMP_COUNT; compi++)
 			timer->comp[compi].comp_cycles = 0;
 		timer->tov_cycles = 0;
 	}
 
-
-	avr_cycle_timer_cancel(avr, avr_timer_tov, timer);
-	avr_cycle_timer_cancel(avr, avr_timer_compa, timer);
-	avr_cycle_timer_cancel(avr, avr_timer_compb, timer);
-	avr_cycle_timer_cancel(avr, avr_timer_compc, timer);
+	if (had_tov)
+		avr_cycle_timer_cancel(avr, avr_timer_tov, timer);
+	if (had_c0)
+		avr_cycle_timer_cancel(avr, avr_timer_compa, timer);
+	if (had_c1)
+		avr_cycle_timer_cancel(avr, avr_timer_compb, timer);
+	if (had_c2)
+		avr_cycle_timer_cancel(avr, avr_timer_compc, timer);
 }
 
 static void
@@ -549,7 +557,8 @@ avr_timer_configure(
 			p->tov_base = 0;
 	}
 
-	if (reset) {
+	if (reset && ((use_ext_clock && !virt_ext_clock) ||
+				  (p->ext_clock_flags & AVR_TIMER_EXTCLK_FLAG_IRQ))) {
 		avr_ioport_getirq_t req = {
 			.bit = p->ext_clock_pin
 		};
@@ -559,10 +568,12 @@ avr_timer_configure(
 				if (p->trace)
 					AVR_LOG(p->io.avr, LOG_TRACE, "%s: timer%c connecting T%c pin IRQ %d\n", __FUNCTION__, p->name, p->name, req.irq[0]->irq);
 				avr_irq_register_notify(req.irq[0], avr_timer_irq_ext_clock, p);
+				p->ext_clock_flags |= AVR_TIMER_EXTCLK_FLAG_IRQ;
 			} else {
 				if (p->trace)
 					AVR_LOG(p->io.avr, LOG_TRACE, "%s: timer%c disconnecting T%c pin IRQ %d\n", __FUNCTION__, p->name, p->name, req.irq[0]->irq);
 				avr_irq_unregister_notify(req.irq[0], avr_timer_irq_ext_clock, p);
+				p->ext_clock_flags &= ~AVR_TIMER_EXTCLK_FLAG_IRQ;
 			}
 		}
 	}

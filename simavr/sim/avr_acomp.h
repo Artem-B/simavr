@@ -78,6 +78,7 @@ typedef struct avr_acomp_t {
 	uint16_t		adc_values[16];	// current values on the ADCs inputs
 	uint16_t		ain_values[2];  // current values on AIN inputs
 	avr_irq_t*		timer_irq;
+	uint8_t			mux_deps_registered;
 } avr_acomp_t;
 
 void avr_acomp_init(avr_t * avr, avr_acomp_t * port);

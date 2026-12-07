@@ -2,6 +2,7 @@
 	sim_core.c
 
 	Copyright 2008, 2009 Michel Pollet <buserror@gmail.com>
+	Copyright 2026 Artem Belevich <artemb@gmail.com>
 
  	This file is part of simavr.
 
@@ -189,7 +190,23 @@ _avr_flash_read16le(
 	avr_t * avr,
 	avr_flashaddr_t addr)
 {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+	uint16_t v;
+	memcpy(&v, &avr->flash[addr], sizeof(v));
+	return v;
+#else
 	return(avr->flash[addr] | (avr->flash[addr + 1] << 8));
+#endif
+}
+
+static inline avr_flashaddr_t
+_avr_flash_wrap(
+	avr_t * avr,
+	avr_flashaddr_t pc)
+{
+	if (likely(((avr->flashend + 1) & avr->flashend) == 0))
+		return pc & avr->flashend;
+	return pc % (avr->flashend + 1);
 }
 
 static inline void _call_register_irqs(avr_t * avr, uint16_t addr)
@@ -290,31 +307,36 @@ uint8_t avr_core_watch_read(avr_t *avr, uint16_t addr)
  * if it's an IO register (> 31) also (try to) call any callback that was
  * registered to track changes to that register.
  */
-static inline void _avr_set_r(avr_t * avr, uint16_t r, uint8_t v)
+static void _avr_set_io_slow(avr_t * avr, uint16_t r, uint8_t v)
 {
-	REG_TOUCH(avr, r);
-
 	if (r == R_SREG) {
 		avr->data[R_SREG] = v;
 		// unsplit the SREG
 		SET_SREG_FROM(avr, v);
 		SREG();
 	}
-	if (r > 31) {
-		avr_io_addr_t io = AVR_DATA_TO_IO(r);
-		if (avr->io[io].w.c) {
-			avr->io[io].w.c(avr, r, v, avr->io[io].w.param);
-		} else {
-			avr->data[r] = v;
-			if (avr->io[io].irq) {
-				avr_raise_irq(avr->io[io].irq + AVR_IOMEM_IRQ_ALL, v);
-				for (int i = 0; i < 8; i++)
-					avr_raise_irq(avr->io[io].irq + i, (v >> i) & 1);
-			}
+	avr_io_addr_t io = AVR_DATA_TO_IO(r);
+	if (avr->io[io].w.c) {
+		avr->io[io].w.c(avr, r, v, avr->io[io].w.param);
+	} else {
+		avr->data[r] = v;
+		if (unlikely(avr->io[io].irq != NULL)) {
+			avr_raise_irq(avr->io[io].irq + AVR_IOMEM_IRQ_ALL, v);
+			for (int i = 0; i < 8; i++)
+				avr_raise_irq(avr->io[io].irq + i, (v >> i) & 1);
 		}
-        // _call_register_irqs(avr, r); // else section above could then be removed ?
+	}
+	if (unlikely(avr->sram_tracepoint_count))
 		_call_sram_irqs(avr, r); // Only for io region
-	} else
+}
+
+static inline void _avr_set_r(avr_t * avr, uint16_t r, uint8_t v)
+{
+	REG_TOUCH(avr, r);
+
+	if (unlikely(r > 31))
+		_avr_set_io_slow(avr, r, v);
+	else
 		avr->data[r] = v;
 }
 
@@ -346,9 +368,24 @@ inline uint16_t _avr_sp_get(avr_t * avr)
 	return avr->data[R_SPL] | (avr->data[R_SPH] << 8);
 }
 
+static inline void _avr_sp_set_fast(avr_t * avr, uint16_t sp)
+{
+	avr_io_addr_t io = AVR_DATA_TO_IO(R_SPL);
+	if (likely(!avr->io[io].w.c && !avr->io[io].irq &&
+			   !avr->io[io + 1].w.c && !avr->io[io + 1].irq &&
+			   !avr->sram_tracepoint_count)) {
+		REG_TOUCH(avr, R_SPL);
+		REG_TOUCH(avr, R_SPH);
+		avr->data[R_SPL] = sp;
+		avr->data[R_SPH] = sp >> 8;
+	} else {
+		_avr_set_r16le(avr, R_SPL, sp);
+	}
+}
+
 inline void _avr_sp_set(avr_t * avr, uint16_t sp)
 {
-	_avr_set_r16le(avr, R_SPL, sp);
+	_avr_sp_set_fast(avr, sp);
 }
 
 /*
@@ -356,6 +393,15 @@ inline void _avr_sp_set(avr_t * avr, uint16_t sp)
  */
 static inline void _avr_set_ram(avr_t * avr, uint16_t addr, uint8_t v)
 {
+#if !AVR_STACK_WATCH
+	if (likely(addr > avr->ioend && addr <= avr->ramend &&
+			   !avr->gdb && !avr->sram_tracepoint_count)) {
+		avr->data[addr] = v;
+		if (unlikely(addr < MAX_IOs + 32 && avr->io[AVR_DATA_TO_IO(addr)].irq))
+			_call_register_irqs(avr, addr);
+		return;
+	}
+#endif
 	if (addr <= avr->ioend) {
 		if (addr < MAX_IOs + 32) {
 			_avr_set_r(avr, addr, v);
@@ -372,7 +418,7 @@ static inline void _avr_set_ram(avr_t * avr, uint16_t addr, uint8_t v)
 /*
  * Get a value from SRAM.
  */
-static inline uint8_t _avr_get_ram(avr_t * avr, uint16_t addr)
+static uint8_t _avr_get_ram_slow(avr_t * avr, uint16_t addr)
 {
 	if (addr == R_SREG) {
 		/*
@@ -396,6 +442,13 @@ static inline uint8_t _avr_get_ram(avr_t * avr, uint16_t addr)
 #endif
 	}
 	return avr_core_watch_read(avr, addr);
+}
+
+static inline uint8_t _avr_get_ram(avr_t * avr, uint16_t addr)
+{
+	if (likely(((addr > avr->ioend && addr <= avr->ramend) || addr < 32) && !avr->gdb))
+		return avr->data[addr];
+	return _avr_get_ram_slow(avr, addr);
 }
 
 /*
@@ -1566,7 +1619,7 @@ run_one_again:
 		case 0xc000: {	// RJMP -- 1100 kkkk kkkk kkkk
 			get_o12(opcode);
 			STATE("rjmp .%d [%04x]\n", o >> 1, new_pc + o);
-			new_pc = (new_pc + o) % (avr->flashend+1);
+			new_pc = _avr_flash_wrap(avr, new_pc + o);
 			cycle++;
 			TRACE_JUMP();
 		}	break;
@@ -1575,7 +1628,7 @@ run_one_again:
 			get_o12(opcode);
 			STATE("rcall .%d [%04x]\n", o >> 1, new_pc + o);
 			cycle += _avr_push_addr(avr, new_pc);
-			new_pc = (new_pc + o) % (avr->flashend+1);
+			new_pc = _avr_flash_wrap(avr, new_pc + o);
 			// 'rcall .1' is used as a cheap "push 16 bits of room on the stack"
 			if (o != 0) {
 				TRACE_JUMP();

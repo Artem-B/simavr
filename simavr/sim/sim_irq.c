@@ -213,16 +213,15 @@ _avr_raise_irq_float_hooks(
 		avr_irq_hook_t * next = hook->next;
 			// prevents reentrance / endless calling loops
 		if (hook->busy == 0) {
-			hook->busy++;
+			hook->busy = 1;
 			if (hook->notify) {
 				hook->notify(irq, output, hook->param);
 				if (irq->flags & IRQ_FLAG_NTF_STOP) {
 					irq->flags &= ~IRQ_FLAG_NTF_STOP;
-					hook->busy--;
+					hook->busy = 0;
 					return; // Stop immediately, leaving irq->value untouched
 				}
-			}
-			if (hook->chain) {
+			} else if (hook->chain) {
 				avr_irq_t * c = hook->chain;
 				uint8_t cf = c->flags;
 				if (!(cf & IRQ_FLAG_STRONG)) {
@@ -239,7 +238,7 @@ _avr_raise_irq_float_hooks(
 					}
 				}
 			}
-			hook->busy--;
+			hook->busy = 0;
 		}
 		hook = next;
 	}

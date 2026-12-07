@@ -80,28 +80,36 @@ avr_ioport_update_irqs(
 {
 	avr_t * avr = p->io.avr;
 	uint8_t ddr = avr->data[p->r_ddr];
+	uint8_t port = avr->data[p->r_port];
+	uint8_t pull_mask = p->external.pull_mask;
+	uint8_t pull_val = p->external.pull_value;
+	avr_irq_t * irqs = p->io.irq;
 
 	// Set the PORT value if the pin is marked as output
 	// otherwise, if there is an 'external' pullup, set it
 	// otherwise, if the PORT pin was 1 to indicate an
 	// internal pullup, set that.
 
-	for (int i = 0; i < 8; i++) {
-		if (ddr & (1 << i))
-			avr_raise_irq(p->io.irq + i, (avr->data[p->r_port] >> i) & 1);
-		else if (!avr->options.no_pullups) {
-			if (p->external.pull_mask & (1 << i))
-				avr_raise_irq(p->io.irq + i,
-							  (p->external.pull_value >> i) & 1);
-			else if (((avr->data[p->r_port] >> i) & 1) &&
-					 (!p->pud.reg || avr_regbit_get(avr, p->pud) == 0)) {
-				avr_raise_irq(p->io.irq + i, 1);
-			}
+	uint8_t active = ddr;
+	uint8_t out_vals = port & ddr;
+	if (!avr->options.no_pullups) {
+		uint8_t ext_in = pull_mask & ~ddr;
+		active |= ext_in;
+		out_vals |= pull_val & ext_in;
+		if (!p->pud.reg || avr_regbit_get(avr, p->pud) == 0) {
+			uint8_t int_pull = port & ~(ddr | pull_mask);
+			active |= int_pull;
+			out_vals |= int_pull;
 		}
 	}
-	uint8_t pin = (avr->data[p->r_pin] & ~ddr) | (avr->data[p->r_port] & ddr);
-	pin = (pin & ~p->external.pull_mask) | p->external.pull_value;
-	avr_raise_irq(p->io.irq + IOPORT_IRQ_PIN_ALL, pin);
+	while (active) {
+		int i = __builtin_ctz(active);
+		active &= active - 1;
+		avr_raise_irq(irqs + i, (out_vals >> i) & 1);
+	}
+	uint8_t pin = (avr->data[p->r_pin] & ~ddr) | (port & ddr);
+	pin = (pin & ~pull_mask) | pull_val;
+	avr_raise_irq(irqs + IOPORT_IRQ_PIN_ALL, pin);
 }
 
 static void

@@ -2,6 +2,7 @@
 	sim_cycle_timers.c
 
 	Copyright 2008-2012 Michel Pollet <buserror@gmail.com>
+	Copyright 2026 Artem Belevich <artemb@gmail.com>
 
  	This file is part of simavr.
 
@@ -63,7 +64,7 @@ avr_cycle_timer_reset(
 	avr->run_cycle_limit = 1;
 }
 
-static avr_cycle_count_t
+static inline avr_cycle_count_t
 avr_cycle_timer_return_sleep_run_cycles_limited(
 	avr_t *avr,
 	avr_cycle_count_t sleep_cycle_count)
@@ -78,7 +79,7 @@ avr_cycle_timer_return_sleep_run_cycles_limited(
 	return(sleep_cycle_count);
 }
 
-static void
+static inline void
 avr_cycle_timer_reset_sleep_run_cycles_limited(
 	avr_t *avr)
 {
@@ -96,6 +97,21 @@ avr_cycle_timer_reset_sleep_run_cycles_limited(
 	avr_cycle_timer_return_sleep_run_cycles_limited(avr, sleep_cycle_count);
 }
 
+static inline void
+avr_cycle_timer_insert_slot(
+		avr_cycle_timer_pool_t * pool,
+		avr_cycle_timer_slot_p t,
+		avr_cycle_count_t abs_when)
+{
+	t->when = abs_when;
+	avr_cycle_timer_slot_p loop = pool->timer, last = NULL;
+	while (loop && loop->when <= abs_when) {
+		last = loop;
+		loop = loop->next;
+	}
+	INSERT(pool->timer, last, t);
+}
+
 // no sanity checks checking here, on purpose
 static void
 avr_cycle_timer_insert(
@@ -110,7 +126,7 @@ avr_cycle_timer_insert(
 
 	avr_cycle_timer_slot_p t = pool->timer_free;
 
-	if (!t) {
+	if (unlikely(!t)) {
 		AVR_LOG(avr, LOG_ERROR, "CYCLE: %s: ran out of timers (%d)!\n", __func__, MAX_CYCLE_TIMERS);
 		return;
 	}
@@ -119,17 +135,8 @@ avr_cycle_timer_insert(
 	t->next = NULL;
 	t->timer = timer;
 	t->param = param;
-	t->when = when;
 
-	// find its place in the list
-	avr_cycle_timer_slot_p loop = pool->timer, last = NULL;
-	while (loop) {
-		if (loop->when > when)
-			break;
-		last = loop;
-		loop = loop->next;
-	}
-	INSERT(pool->timer, last, t);
+	avr_cycle_timer_insert_slot(pool, t, when);
 }
 
 void
@@ -141,14 +148,28 @@ avr_cycle_timer_register(
 {
 	avr_cycle_timer_pool_t * pool = &avr->cycle_timers;
 
-	// remove it if it was already scheduled
-	avr_cycle_timer_cancel(avr, timer, param);
-
-	if (!pool->timer_free) {
-		AVR_LOG(avr, LOG_ERROR, "CYCLE: %s: pool is full (%d)!\n", __func__, MAX_CYCLE_TIMERS);
-		return;
+	// Detach existing slot if already scheduled so we can reuse it directly
+	avr_cycle_timer_slot_p t = pool->timer, last = NULL;
+	while (t) {
+		if (t->timer == timer && t->param == param) {
+			DETACH(pool->timer, last, t);
+			break;
+		}
+		last = t;
+		t = t->next;
 	}
-	avr_cycle_timer_insert(avr, when, timer, param);
+	if (!t) {
+		t = pool->timer_free;
+		if (unlikely(!t)) {
+			AVR_LOG(avr, LOG_ERROR, "CYCLE: %s: pool is full (%d)!\n", __func__, MAX_CYCLE_TIMERS);
+			return;
+		}
+		pool->timer_free = t->next;
+		t->timer = timer;
+		t->param = param;
+	}
+	t->next = NULL;
+	avr_cycle_timer_insert_slot(pool, t, avr->cycle + when);
 	avr_cycle_timer_reset_sleep_run_cycles_limited(avr);
 }
 

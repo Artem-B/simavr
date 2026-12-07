@@ -247,7 +247,7 @@ void _call_sram_irqs(avr_t *avr, uint16_t addr) {
 
 void avr_core_watch_write(avr_t *avr, uint16_t addr, uint8_t v)
 {
-	if (addr > avr->ramend) {
+	if (unlikely(addr > avr->ramend)) {
 		uint16_t ramstart = avr->ioend + 1;
 		uint16_t ramsize = avr->ramend - ramstart + 1;
 		uint16_t wrapped_addr = ramstart + ((addr - ramstart) % ramsize);
@@ -271,18 +271,21 @@ void avr_core_watch_write(avr_t *avr, uint16_t addr, uint8_t v)
 	}
 #endif
 
-	if (avr->gdb) {
+	if (unlikely(avr->gdb != NULL)) {
 		avr_gdb_handle_watchpoints(avr, addr, AVR_GDB_WATCH_WRITE);
 	}
 
 	avr->data[addr] = v;
-	_call_register_irqs(avr, addr);
-	_call_sram_irqs(avr, addr);
+	if (unlikely(addr >= 32 && addr < MAX_IOs + 32 &&
+				 avr->io[AVR_DATA_TO_IO(addr)].irq != NULL))
+		_call_register_irqs(avr, addr);
+	if (unlikely(avr->sram_tracepoint_count))
+		_call_sram_irqs(avr, addr);
 }
 
 uint8_t avr_core_watch_read(avr_t *avr, uint16_t addr)
 {
-	if (addr > avr->ramend) {
+	if (unlikely(addr > avr->ramend)) {
 		uint16_t ramstart = avr->ioend + 1;
 		uint16_t ramsize = avr->ramend - ramstart + 1;
 		uint16_t wrapped_addr = ramstart + ((addr - ramstart) % ramsize);
@@ -294,7 +297,7 @@ uint8_t avr_core_watch_read(avr_t *avr, uint16_t addr)
 		addr = wrapped_addr;
 	}
 
-	if (avr->gdb) {
+	if (unlikely(avr->gdb != NULL)) {
 		avr_gdb_handle_watchpoints(avr, addr, AVR_GDB_WATCH_READ);
 	}
 

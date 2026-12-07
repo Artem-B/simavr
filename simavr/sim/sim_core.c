@@ -199,6 +199,7 @@ _avr_flash_read16le(
 #endif
 }
 
+#if !defined(SIMAVR_CORE_THREADED) || CONFIG_SIMAVR_TRACE || !defined(__GNUC__)
 static inline avr_flashaddr_t
 _avr_flash_wrap(
 	avr_t * avr,
@@ -208,6 +209,7 @@ _avr_flash_wrap(
 		return pc & avr->flashend;
 	return pc % (avr->flashend + 1);
 }
+#endif
 
 static void _raise_register_irqs(avr_irq_t * irq, uint8_t v)
 {
@@ -303,7 +305,7 @@ uint8_t avr_core_watch_read(avr_t *avr, uint16_t addr)
  * if it's an IO register (> 31) also (try to) call any callback that was
  * registered to track changes to that register.
  */
-static void _avr_set_io_slow(avr_t * avr, uint16_t r, uint8_t v)
+void _avr_set_io_slow(avr_t * avr, uint16_t r, uint8_t v)
 {
 	if (r == R_SREG) {
 		avr->data[R_SREG] = v;
@@ -343,6 +345,7 @@ _avr_set_r16le(
 	_avr_set_r(avr, r + 1, v >> 8);
 }
 
+#if !defined(SIMAVR_CORE_THREADED) || CONFIG_SIMAVR_TRACE || !defined(__GNUC__)
 static inline void
 _avr_set_r16le_hl(
 	avr_t * avr,
@@ -352,6 +355,7 @@ _avr_set_r16le_hl(
 	_avr_set_r(avr, r + 1, v >> 8);
 	_avr_set_r(avr, r , v);
 }
+#endif
 
 /*
  * Stack pointer access
@@ -403,10 +407,15 @@ static inline void _avr_set_ram(avr_t * avr, uint16_t addr, uint8_t v)
 	avr_core_watch_write(avr, addr, v);
 }
 
+void _avr_set_ram_slow(avr_t * avr, uint16_t addr, uint8_t v)
+{
+	_avr_set_ram(avr, addr, v);
+}
+
 /*
  * Get a value from SRAM.
  */
-static uint8_t _avr_get_ram_slow(avr_t * avr, uint16_t addr)
+uint8_t _avr_get_ram_slow(avr_t * avr, uint16_t addr)
 {
 	if (addr == R_SREG) {
 		/*
@@ -441,6 +450,7 @@ static inline uint8_t _avr_get_ram(avr_t * avr, uint16_t addr)
 	return _avr_get_ram_slow(avr, addr);
 }
 
+#if !defined(SIMAVR_CORE_THREADED) || CONFIG_SIMAVR_TRACE || !defined(__GNUC__)
 /*
  * Stack push accessors.
  */
@@ -458,6 +468,7 @@ static inline uint8_t _avr_pop8(avr_t * avr)
 	_avr_sp_set(avr, sp);
 	return res;
 }
+#endif
 
 int _avr_push_addr(avr_t * avr, avr_flashaddr_t addr)
 {
@@ -511,7 +522,7 @@ const char * avr_regname(avr_t * avr, unsigned int reg)
 /*
  * Called when an invalid opcode is decoded.  Updating avr->pc will work.
  */
-static void _avr_invalid_opcode(avr_t * avr)
+void _avr_invalid_opcode(avr_t * avr)
 {
 	/* This could be an attempt by simulation-aware firmware to summon a demon,
 	 * or other assistance. Raise an IRQ and if the CPU state is changed by
@@ -687,6 +698,8 @@ void avr_dump_state(avr_t * avr)
  * See the Atmel data sheet for the instruction set for more info.
  *
 \****************************************************************************/
+
+#if !defined(SIMAVR_CORE_THREADED) || CONFIG_SIMAVR_TRACE || !defined(__GNUC__)
 
 static  void
 _avr_flags_zns (struct avr_t * avr, uint8_t res)
@@ -1711,3 +1724,5 @@ run_one_again:
 
 	return new_pc;
 }
+
+#endif /* !SIMAVR_CORE_THREADED || CONFIG_SIMAVR_TRACE || !__GNUC__ */

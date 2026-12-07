@@ -429,6 +429,7 @@ typedef struct avr_t {
 	// Fast-path hooks (avoid io_port ioctl list walks on WDR and LPM)
 	struct avr_io_t *	watchdog;
 	avr_regbit_t		selfprgen;
+	void *				decode_cache;		// optional pre-decoded flash cache (sim_core_fast)
 } avr_t;
 
 

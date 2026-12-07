@@ -23,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "avr_flash.h"
+#include "sim_core.h"
 
 static avr_cycle_count_t
 avr_progen_clear(
@@ -131,6 +132,7 @@ avr_flash_ioctl(
 					AVR_LOG(avr, LOG_TRACE, "FLASH: Erasing page %04x (%d)\n", (z / p->spm_pagesize), p->spm_pagesize);
 					for (int i = 0; i < p->spm_pagesize; i++)
 						avr->flash[z++] = 0xff;
+					avr_core_invalidate_decode_cache(avr);
 				} else if (avr_regbit_get(avr, p->pgwrt)) {
 					z &= ~(p->spm_pagesize - 1);
 					AVR_LOG(avr, LOG_TRACE, "FLASH: Writing page %04x (%d)\n", (z / p->spm_pagesize), p->spm_pagesize);
@@ -139,6 +141,7 @@ avr_flash_ioctl(
 						avr->flash[z++] = p->tmppage[i] >> 8;
 					}
 					avr_flash_clear_temppage(p);
+					avr_core_invalidate_decode_cache(avr);
 				} else if (avr_regbit_get(avr, p->blbset)) {
 					AVR_LOG(avr, LOG_TRACE, "FLASH: Setting lock bits (ignored)\n");
 				} else if (p->flags & AVR_SELFPROG_HAVE_RWW && avr_regbit_get(avr, p->rwwsre)) {

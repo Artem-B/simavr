@@ -202,6 +202,7 @@ avr_terminate(
 	}
 	avr_deallocate_ios(avr);
 
+	avr_core_invalidate_decode_cache(avr);
 	if (avr->flash) free(avr->flash);
 	if (avr->data) free(avr->data);
 	if (avr->io_console_buffer.buf) {
@@ -238,6 +239,7 @@ avr_reset(
 
 	AVR_LOG(avr, LOG_TRACE, "%s reset\n", avr->mmcu);
 
+	avr_core_invalidate_decode_cache(avr);
 	avr->resetting = 1;
 
 	/* Save the reset flags. */
@@ -393,6 +395,7 @@ avr_loadcode(
 		abort();
 	}
 	memcpy(avr->flash + address, code, size);
+	avr_core_invalidate_decode_cache(avr);
 }
 
 /**

@@ -44,6 +44,15 @@ extern struct text_colors simavr_font;
 avr_flashaddr_t avr_run_one(avr_t * avr);
 
 /*
+ * Invalidate cached decoded flash instructions (call after flash writes).
+ */
+#if defined(SIMAVR_CORE_THREADED) && !CONFIG_SIMAVR_TRACE && defined(__GNUC__)
+void avr_core_invalidate_decode_cache(avr_t * avr);
+#else
+static inline void avr_core_invalidate_decode_cache(avr_t * avr) { (void)avr; }
+#endif
+
+/*
  * These are for internal access to the stack (for interrupts)
  */
 uint16_t _avr_sp_get(avr_t * avr);

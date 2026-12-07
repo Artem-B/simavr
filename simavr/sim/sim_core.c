@@ -1109,7 +1109,10 @@ run_one_again:
 				}	break;
 				case 0x95a8: { // WDR -- Watchdog Reset -- 1001 0101 1010 1000
 					STATE("wdr\n");
-					avr_ioctl(avr, AVR_IOCTL_WATCHDOG_RESET, 0);
+					if (likely(avr->watchdog_reset_cb))
+						avr->watchdog_reset_cb(avr, avr->watchdog_reset_param);
+					else
+						avr_ioctl(avr, AVR_IOCTL_WATCHDOG_RESET, 0);
 				}	break;
 				case 0x95e8: { // SPM -- Store Program Memory -- 1001 0101 1110 1000
 					STATE("spm\n");
@@ -1152,7 +1155,8 @@ run_one_again:
 					STATE("lpm %s, (Z[%04x]) \t%s\n",
 					      AVR_REGNAME(0), z, FAS(z));
 					uint8_t v = avr->flash[z];
-					avr_ioctl(avr, AVR_IOCTL_FLASH_LPM, &v);
+					if (unlikely(avr->selfprgen_active))
+						avr_ioctl(avr, AVR_IOCTL_FLASH_LPM, &v);
 					_avr_set_r(avr, 0, v);
 					cycle += 2; // 3 cycles
 				}	break;
@@ -1169,7 +1173,8 @@ run_one_again:
 					      AVR_REGNAME(0), z >> 16,
 					      z & 0xffff, FAS(z));
 					uint8_t v = avr->flash[z];
-					avr_ioctl(avr, AVR_IOCTL_FLASH_LPM, &v);
+					if (unlikely(avr->selfprgen_active))
+						avr_ioctl(avr, AVR_IOCTL_FLASH_LPM, &v);
 					_avr_set_r(avr, 0, v);
 					cycle += 2; // 3 cycles
 				}	break;
@@ -1192,7 +1197,8 @@ run_one_again:
 							STATE("lpm %s, (Z[%04x]%s)\t\t%s\n",
 							      AVR_REGNAME(d), z, op ? "+" : "", FAS(z));
 							uint8_t v = avr->flash[z];
-							avr_ioctl(avr, AVR_IOCTL_FLASH_LPM, &v);
+							if (unlikely(avr->selfprgen_active))
+								avr_ioctl(avr, AVR_IOCTL_FLASH_LPM, &v);
 							_avr_set_r(avr, d, v);
 							if (op) {
 								z++;
@@ -1215,7 +1221,8 @@ run_one_again:
 							STATE("elpm %s, (Z[%02x:%04x]%s)\t\t%s\n",
 							      AVR_REGNAME(d), z >> 16, z & 0xffff, op ? "+" : "", FAS(z));
 							uint8_t v = avr->flash[z];
-							avr_ioctl(avr, AVR_IOCTL_FLASH_LPM, &v);
+							if (unlikely(avr->selfprgen_active))
+								avr_ioctl(avr, AVR_IOCTL_FLASH_LPM, &v);
 							_avr_set_r(avr, d, v);
 							if (op) {
 								z++;

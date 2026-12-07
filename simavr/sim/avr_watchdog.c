@@ -29,13 +29,20 @@ static avr_cycle_count_t avr_watchdog_timer(
 {
 	avr_watchdog_t * p = (avr_watchdog_t *)param;
 
+	avr_cycle_count_t deadline = p->reset_cycle + p->cycle_count;
+	if (deadline > when) {
+		return deadline;
+	}
+
 	if (avr_regbit_get(avr, p->watchdog.enable)) {
 		AVR_LOG(avr, LOG_TRACE, "WATCHDOG: timer fired.\n");
 		avr_raise_interrupt(avr, &p->watchdog);
+		p->reset_cycle = when;
 		return when + p->cycle_count;
 	} else if (avr_regbit_get(avr, p->wde)) {
 		AVR_LOG(avr, LOG_TRACE,
 				"WATCHDOG: timer fired without interrupt. Resetting\n");
+		p->timer_armed = 0;
 		avr_regbit_set(avr, p->wdrf);
 
 		/* Ideally we would perform a reset here via 'avr_reset'
@@ -43,6 +50,8 @@ static avr_cycle_count_t avr_watchdog_timer(
 		 * This magic value tells the timer code to reset.
 		 */
 		return TIMER_RESET;
+	} else {
+		p->timer_armed = 0;
 	}
 
 	return 0;
@@ -87,9 +96,12 @@ static void avr_watchdog_set_cycle_count_and_timer(
 				message[enable_changed][wdp_changed], 2048 << wdp,
 				1 << wdp, (int)p->cycle_count);
 
+		p->reset_cycle = avr->cycle;
+		p->timer_armed = 1;
 		avr_cycle_timer_register(avr, p->cycle_count, avr_watchdog_timer, p);
 	} else if (enable_changed) {
 		AVR_LOG(avr, LOG_TRACE, "WATCHDOG: disabled\n");
+		p->timer_armed = 0;
 		avr_cycle_timer_cancel(avr, avr_watchdog_timer, p);
 	}
 }
@@ -140,6 +152,21 @@ static void avr_watchdog_write(
 	}
 }
 
+static void avr_watchdog_wdr(avr_t * avr, void * param)
+{
+	avr_watchdog_t * p = (avr_watchdog_t *)param;
+
+	if (likely(p->timer_armed)) {
+		p->reset_cycle = avr->cycle;
+	} else if (avr_regbit_get(avr, p->wde) ||
+			avr_regbit_get(avr, p->watchdog.enable)) {
+		p->reset_cycle = avr->cycle;
+		p->timer_armed = 1;
+		avr_cycle_timer_register(avr, p->cycle_count,
+				avr_watchdog_timer, p);
+	}
+}
+
 /*
  * called by the core when a WTD instruction is found
  */
@@ -150,10 +177,7 @@ static int avr_watchdog_ioctl(
 	int res = -1;
 
 	if (ctl == AVR_IOCTL_WATCHDOG_RESET) {
-		if (avr_regbit_get(p->io.avr, p->wde) ||
-				avr_regbit_get(p->io.avr, p->watchdog.enable))
-			avr_cycle_timer_register(p->io.avr, p->cycle_count,
-					avr_watchdog_timer, p);
+		avr_watchdog_wdr(p->io.avr, p);
 		res = 0;
 	}
 
@@ -182,6 +206,9 @@ static void avr_watchdog_reset(avr_io_t * port)
 {
 	avr_watchdog_t * p = (avr_watchdog_t *)port;
 	avr_t * avr = p->io.avr;
+
+	p->timer_armed = 0;
+	p->reset_cycle = 0;
 
 	if (avr_regbit_get(avr, p->wdrf)) {
 		/*
@@ -214,4 +241,6 @@ void avr_watchdog_init(avr_t * avr, avr_watchdog_t * p)
 	avr_register_vector(avr, &p->watchdog);
 
 	avr_register_io_write(avr, p->wdce.reg, avr_watchdog_write, p);
+	avr->watchdog_reset_cb = avr_watchdog_wdr;
+	avr->watchdog_reset_param = p;
 }

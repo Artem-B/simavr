@@ -40,6 +40,8 @@ typedef struct avr_watchdog_t {
 	avr_int_vector_t watchdog;	// watchdog interrupt
 
 	avr_cycle_count_t	cycle_count;
+	avr_cycle_count_t	reset_cycle;	// last cycle when WDR or enable ran
+	uint8_t				timer_armed;	// non-zero while watchdog timer is scheduled
 } avr_watchdog_t;
 
 /* takes no parameter */

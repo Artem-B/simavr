@@ -253,6 +253,11 @@ typedef struct avr_t {
 
 	struct simavr_options options;	// Simulation options.
 
+	// Fast-path watchdog reset hook (avoids io_port ioctl list walk on WDR)
+	void (*watchdog_reset_cb)(struct avr_t * avr, void * param);
+	void *				watchdog_reset_param;
+	uint8_t				selfprgen_active;	// non-zero while SPMCSR.SELFPRGEN is set
+
 	// called at init time
 	void (*init)(struct avr_t * avr);
 	// called at reset time

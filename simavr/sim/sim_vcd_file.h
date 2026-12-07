@@ -58,6 +58,7 @@ typedef struct avr_vcd_signal_t {
 	char 			alias[8];		// VCD alias
 	uint8_t			size;			// in bits
 	char 			name[32];		// full human name
+	avr_irq_t *		source_irq;		// source IRQ connected while recording
 } avr_vcd_signal_t, *avr_vcd_signal_p;
 
 typedef struct avr_vcd_log_t {

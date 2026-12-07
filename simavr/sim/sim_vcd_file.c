@@ -384,6 +384,8 @@ avr_vcd_close(
 	for (int i = 0; i < vcd->signal_count; i++) {
 		avr_vcd_signal_t * s = &vcd->signal[i];
 
+		if (s->source_irq)
+			avr_unconnect_irq(s->source_irq, &s->irq);
 		avr_free_irq(&s->irq, 1);
 	}
 
@@ -572,8 +574,10 @@ avr_vcd_add_signal(
 	const char * names[1] = { iname };
 	avr_init_irq(&vcd->avr->irq_pool, &s->irq, index, 1, names);
 	avr_irq_register_notify(&s->irq, _avr_vcd_notify, vcd);
+	s->source_irq = signal_irq;
 
-	avr_connect_irq(signal_irq, &s->irq);
+	if (vcd->output || vcd->text)
+		avr_connect_irq(signal_irq, &s->irq);
 	return 0;
 }
 
@@ -638,6 +642,8 @@ avr_vcd_start_with_comment(
 
 		fprintf(vcd->output, "%s\n",
 				_avr_vcd_get_float_signal_text(s, out));
+		if (s->source_irq)
+			avr_connect_irq(s->source_irq, &s->irq);
 	}
 	fprintf(vcd->output, "$end\n");
 	avr_cycle_timer_register(vcd->avr, vcd->period, _avr_vcd_timer, vcd);
@@ -659,8 +665,16 @@ avr_vcd_stop(
 	if (vcd->input)
 		fclose(vcd->input);
 	vcd->input = NULL;
-	if (vcd->output)
+	if (vcd->output) {
+		if (!vcd->text) {
+			for (int i = 0; i < vcd->signal_count; i++) {
+				avr_vcd_signal_t * s = &vcd->signal[i];
+				if (s->source_irq)
+					avr_unconnect_irq(s->source_irq, &s->irq);
+			}
+		}
 		fclose(vcd->output);
+	}
 	vcd->output = NULL;
 	return 0;
 }

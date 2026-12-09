@@ -25,6 +25,7 @@
 #ifndef __SIM_VCD_FILE_H__
 #define __SIM_VCD_FILE_H__
 
+#include <stddef.h>
 #include <stdio.h>
 #include "sim_irq.h"
 #include "fifo_declare.h"
@@ -71,11 +72,12 @@ typedef struct avr_vcd_log_t {
 DECLARE_FIFO(avr_vcd_log_t, avr_vcd_fifo, 256);
 
 struct argv_t;
+struct avr_vcd_writer_t;
 
 typedef struct avr_vcd_t {
 	struct avr_t *	avr;	// AVR we are attaching timers to..
 
-	char *			filename;		// .vcd filename
+	char *			filename;		// .vcd, .vcd.zst, .vcd.gz, or .fst filename
 	/* can be input OR output, not both */
 	FILE * 			output;
 	FILE * 			input;
@@ -91,9 +93,15 @@ typedef struct avr_vcd_t {
 	uint64_t 		vcd_to_ns;	// for input unit mapping
 
 	avr_vcd_fifo_t	log;
-
+	/*
+	 * Source IRQs recorded by avr_vcd_add_signal() and connected lazily while
+	 * output or text tracing is active. Kept at the end of avr_vcd_t to
+	 * preserve avr_vcd_signal_t layout. Source IRQs must outlive
+	 * avr_vcd_stop()/avr_vcd_close().
+	 */
 	avr_irq_t *		source_irq[AVR_VCD_MAX_SIGNALS];
 	uint8_t			signals_connected;
+	struct avr_vcd_writer_t * writer;	// buffered/compressed/ring writer state
 } avr_vcd_t;
 
 // initializes a new VCD trace file, and returns zero if all is well
@@ -112,8 +120,7 @@ void
 avr_vcd_close(
 		avr_vcd_t * vcd );
 
-// Add a trace signal to the vcd file. Must be called before avr_vcd_start().
-// signal_irq must remain valid until avr_vcd_stop() / avr_vcd_close().
+// Add a trace signal to the vcd file. Must be called before avr_vcd_start()
 int
 avr_vcd_add_signal(
 		avr_vcd_t * vcd,
@@ -132,6 +139,25 @@ avr_vcd_start_with_comment(
 // stops recording signal values into the file
 int
 avr_vcd_stop(
+		avr_vcd_t * vcd);
+
+/*
+ * Enable circular in-memory tail recording for VCD output.
+ * Must be called before avr_vcd_start().
+ * When max_events > 0, transitions are stored in a ring buffer of the most
+ * recent max_events entries (zero disk I/O during execution) and written with
+ * accurate initial $dumpvars state on avr_vcd_stop(). Pass 0 to disable.
+ */
+int
+avr_vcd_set_ring_buffer(
+		avr_vcd_t * vcd,
+		size_t max_events);
+
+/*
+ * Flush any buffered VCD output to the underlying file/compressor stream.
+ */
+void
+avr_vcd_flush(
 		avr_vcd_t * vcd);
 
 #ifdef __cplusplus

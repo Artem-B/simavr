@@ -5,6 +5,7 @@
 	traces & curves and display them in gtkwave.
 
 	Copyright 2008, 2009 Michel Pollet <buserror@gmail.com>
+	Copyright 2026 Artem Belevich <artemb@gmail.com>
 
  	This file is part of simavr.
 
@@ -28,11 +29,33 @@
 #include <inttypes.h>
 #include <ctype.h>
 #include <time.h>
+#include "sim_cstream.h"
 #include "sim_vcd_file.h"
+#include "sim_fst.h"
 #include "sim_avr.h"
 #include "sim_time.h"
 #include "sim_utils.h"
 #include "sim_core_config.h"
+
+#define AVR_VCD_OUT_BUF_SIZE	(128 * 1024)
+
+typedef struct avr_vcd_writer_t {
+	avr_cwriter_t	cw;
+	uint64_t		oldbase;
+	uint64_t		seen;
+	int				is_fst;
+	int				header_written;
+	char *			comment;
+	avr_fst_writer_t * fst;
+	/* Optional circular tail ring buffer */
+	avr_vcd_log_t *	ring;
+	size_t			ring_cap;
+	size_t			ring_head;
+	size_t			ring_count;
+	uint32_t		init_val[AVR_VCD_MAX_SIGNALS];
+	uint8_t			init_float[AVR_VCD_MAX_SIGNALS];
+	uint8_t			init_known[AVR_VCD_MAX_SIGNALS];
+} avr_vcd_writer_t;
 
 DEFINE_FIFO(avr_vcd_log_t, avr_vcd_fifo);
 
@@ -374,6 +397,247 @@ avr_vcd_init_input(
 	return 0;
 }
 
+static avr_vcd_writer_t *
+_avr_vcd_ensure_writer(
+		avr_vcd_t * vcd)
+{
+	if (!vcd)
+		return NULL;
+	if (!vcd->writer)
+		vcd->writer = calloc(1, sizeof(avr_vcd_writer_t));
+	return vcd->writer;
+}
+
+static void
+_avr_vcd_writer_free_comp(
+		avr_vcd_writer_t * w)
+{
+	if (w->fst) {
+		avr_fst_destroy(w->fst);
+		w->fst = NULL;
+	}
+	avr_cwriter_close(&w->cw);
+}
+
+static avr_cycle_count_t
+_avr_vcd_timer(
+		struct avr_t * avr,
+		avr_cycle_count_t when,
+		void * param)
+{
+	avr_vcd_t * vcd = (avr_vcd_t *)param;
+	if (!vcd->output || !vcd->writer || vcd->writer->is_fst || vcd->writer->ring_cap > 0)
+		return 0;
+	avr_vcd_flush(vcd);
+	return when + vcd->period;
+}
+
+static void
+_avr_vcd_writer_finish(
+		avr_vcd_t * vcd,
+		avr_vcd_writer_t * w)
+{
+	if (!w || !vcd->output)
+		return;
+	int rc;
+	if (w->is_fst) {
+		rc = w->fst ? avr_fst_finish(w->fst) : 0;
+		_avr_vcd_writer_free_comp(w);
+	} else {
+		rc = avr_cwriter_close(&w->cw);
+	}
+	if (rc < 0)
+		AVR_LOG(vcd->avr, LOG_ERROR, "%s: write error on '%s'\n",
+				__func__, vcd->filename ? vcd->filename : "");
+}
+
+static void
+_avr_vcd_buf_puts(
+		avr_vcd_writer_t * w,
+		const char * s)
+{
+	avr_cwriter_write(&w->cw, s, strlen(s));
+}
+
+static inline uint8_t *
+_avr_vcd_fmt_u64(
+		uint8_t * dst,
+		uint64_t v)
+{
+	char tmp[24];
+	int n = 0;
+	do {
+		tmp[n++] = (char)('0' + (v % 10));
+		v /= 10;
+	} while (v);
+	while (n > 0)
+		*dst++ = (uint8_t)tmp[--n];
+	return dst;
+}
+
+static inline uint8_t *
+_avr_vcd_fmt_signal(
+		uint8_t * dst,
+		const avr_vcd_signal_t * s,
+		uint32_t value,
+		int floating)
+{
+	if (s->size == 1) {
+		*dst++ = (uint8_t)(floating ? 'x' : ('0' + (value & 1u)));
+		*dst++ = (uint8_t)s->alias[0];
+		*dst++ = '\n';
+		return dst;
+	}
+	*dst++ = 'b';
+	if (floating) {
+		for (int i = s->size; i > 0; i--)
+			*dst++ = 'x';
+	} else {
+		for (int i = s->size - 1; i >= 0; i--)
+			*dst++ = (uint8_t)((value & (1u << i)) ? '1' : '0');
+	}
+	*dst++ = ' ';
+	*dst++ = (uint8_t)s->alias[0];
+	*dst++ = '\n';
+	return dst;
+}
+
+static inline void
+_avr_vcd_emit_event(
+		avr_vcd_t * vcd,
+		avr_vcd_writer_t * w,
+		uint8_t sigindex,
+		uint64_t when,
+		uint32_t value,
+		int floating)
+{
+	// 1ns base -- 1GHz should be enough
+	uint64_t base = avr_cycles_to_nsec(vcd->avr, when - vcd->start);
+	if (w->is_fst) {
+		avr_fst_emit(w->fst, sigindex, base, value, floating);
+		return;
+	}
+	if (!w->cw.buf)
+		return;
+	uint64_t sigbit = UINT64_C(1) << sigindex;
+
+	/*
+	 * if that trace was seen in this nsec already, we fudge the
+	 * base time to make sure the new value is offset by one nsec,
+	 * to make sure we get at least a small pulse on the waveform.
+	 */
+	if (w->seen && base < w->oldbase)
+		base = w->oldbase;
+	if (base == w->oldbase && (w->seen & sigbit))
+		base++;
+
+	/* Max line size: '#' + 20 digits + '\n' + 'b' + 32 bits + ' ' + alias + '\n' < 64B */
+	avr_cwriter_reserve(&w->cw, 64);
+	uint8_t * p = w->cw.buf + w->cw.pos;
+
+	if (base > w->oldbase || !w->seen) {
+		w->seen = 0;
+		*p++ = '#';
+		p = _avr_vcd_fmt_u64(p, base);
+		*p++ = '\n';
+		w->oldbase = base;
+	}
+	w->seen |= sigbit;
+	p = _avr_vcd_fmt_signal(p, &vcd->signal[sigindex], value, floating);
+	w->cw.pos = (size_t)(p - w->cw.buf);
+}
+
+static void
+_avr_vcd_write_header(
+		avr_vcd_t * vcd,
+		avr_vcd_writer_t * w,
+		const char * comment,
+		int use_ring_init)
+{
+	char line[256];
+	time_t now;
+
+	if (comment) {
+		_avr_vcd_buf_puts(w, "$comment ");
+		_avr_vcd_buf_puts(w, comment);
+		_avr_vcd_buf_puts(w, " $end\n");
+	}
+	time(&now);
+	int n = snprintf(line, sizeof(line),
+			"$date %s$end\n"
+			"$version Simavr " CONFIG_SIMAVR_VERSION " $end\n"
+			"$comment MCU: %s $end\n"
+			"$timescale 1ns $end\n"
+			"$scope module logic $end\n",
+			ctime(&now), vcd->avr->mmcu);
+	if (n > 0)
+		avr_cwriter_write(&w->cw, line, (size_t)n < sizeof(line) ? (size_t)n : sizeof(line) - 1);
+
+	for (int i = 0; i < vcd->signal_count; i++) {
+		n = snprintf(line, sizeof(line), "$var wire %d %s %s $end\n",
+				vcd->signal[i].size, vcd->signal[i].alias, vcd->signal[i].name);
+		if (n > 0)
+			avr_cwriter_write(&w->cw, line, (size_t)n < sizeof(line) ? (size_t)n : sizeof(line) - 1);
+	}
+
+	_avr_vcd_buf_puts(w, "$upscope $end\n$enddefinitions $end\n$dumpvars\n");
+	for (int i = 0; i < vcd->signal_count; i++) {
+		avr_vcd_signal_t * s = &vcd->signal[i];
+		avr_cwriter_reserve(&w->cw, 48);
+		uint8_t * p = w->cw.buf + w->cw.pos;
+		if (use_ring_init && w->init_known[i])
+			p = _avr_vcd_fmt_signal(p, s, w->init_val[i], w->init_float[i]);
+		else
+			p = _avr_vcd_fmt_signal(p, s, 0, 1);
+		w->cw.pos = (size_t)(p - w->cw.buf);
+	}
+	_avr_vcd_buf_puts(w, "$end\n");
+	w->header_written = 1;
+}
+
+int
+avr_vcd_set_ring_buffer(
+		avr_vcd_t * vcd,
+		size_t max_events)
+{
+	if (!vcd || vcd->output)
+		return -1;
+	if (max_events > SIZE_MAX / sizeof(avr_vcd_log_t))
+		return -1;
+	avr_vcd_writer_t * w = _avr_vcd_ensure_writer(vcd);
+	if (!w)
+		return -1;
+	free(w->ring);
+	w->ring = NULL;
+	w->ring_cap = 0;
+	w->ring_head = 0;
+	w->ring_count = 0;
+	if (max_events > 0) {
+		w->ring = malloc(max_events * sizeof(avr_vcd_log_t));
+		if (!w->ring)
+			return -1;
+		w->ring_cap = max_events;
+	}
+	return 0;
+}
+
+void
+avr_vcd_flush(
+		avr_vcd_t * vcd)
+{
+	if (!vcd || !vcd->output || !vcd->writer)
+		return;
+	if (vcd->writer->ring_cap > 0)
+		return;
+	if (vcd->writer->is_fst) {
+		if (vcd->writer->fst)
+			avr_fst_flush_block(vcd->writer->fst);
+		fflush(vcd->output);
+		return;
+	}
+	avr_cwriter_flush(&vcd->writer->cw);
+}
+
 static void
 avr_vcd_connect_signals(
 		avr_vcd_t * vcd)
@@ -412,116 +676,77 @@ avr_vcd_close(
 		avr_free_irq(&s->irq, 1);
 	}
 
+	if (vcd->writer) {
+		_avr_vcd_writer_free_comp(vcd->writer);
+		free(vcd->writer->ring);
+		free(vcd->writer->comment);
+		free(vcd->writer);
+		vcd->writer = NULL;
+	}
+
 	if (vcd->filename) {
 		free(vcd->filename);
 		vcd->filename = NULL;
 	}
 }
 
-static char *
-_avr_vcd_get_float_signal_text(
-		avr_vcd_signal_t * s,
-		char * out)
-{
-	char * dst = out;
-
-	if (s->size > 1)
-		*dst++ = 'b';
-
-	for (int i = s->size; i > 0; i--)
-		*dst++ = 'x';
-	if (s->size > 1)
-		*dst++ = ' ';
-	*dst++ = s->alias[0];
-	*dst = 0;
-	return out;
-}
-
-static char *
-_avr_vcd_get_signal_text(
-		avr_vcd_signal_t * s,
-		char * out,
-		uint32_t value)
-{
-	char * dst = out;
-
-	if (s->size > 1)
-		*dst++ = 'b';
-
-	for (int i = s->size; i > 0; i--)
-		*dst++ = value & (1 << (i-1)) ? '1' : '0';
-	if (s->size > 1)
-		*dst++ = ' ';
-	*dst++ = s->alias[0];
-	*dst = 0;
-	return out;
-}
-
 /* Write queued output to the VCD file. */
+
+static int
+_avr_vcd_open_fst(
+		avr_vcd_t * vcd,
+		avr_vcd_writer_t * w,
+		int use_ring_init)
+{
+	char version[128];
+	char date[119];
+	time_t now;
+	time(&now);
+	snprintf(version, sizeof(version), "Simavr " CONFIG_SIMAVR_VERSION " (%s)",
+			vcd->avr->mmcu);
+	snprintf(date, sizeof(date), "%s", ctime(&now));
+	size_t dlen = strlen(date);
+	while (dlen > 0 && (date[dlen - 1] == '\n' || date[dlen - 1] == '\r'))
+		date[--dlen] = '\0';
+
+	w->fst = avr_fst_create(vcd->output, vcd, version, date);
+	if (!w->fst)
+		return -1;
+	if (use_ring_init) {
+		for (int i = 0; i < vcd->signal_count; i++) {
+			if (w->init_known[i])
+				avr_fst_set_init(w->fst, i, w->init_val[i], w->init_float[i]);
+		}
+	}
+	w->header_written = 1;
+	return 0;
+}
 
 static void
 avr_vcd_flush_log(
 		avr_vcd_t * vcd)
 {
-#if AVR_VCD_MAX_SIGNALS > 32
-	uint64_t seen = 0;
-#else
-	uint32_t seen = 0;
-#endif
-	uint64_t oldbase = 0;	// make sure it's different
-	char out[48];
-
-	if (avr_vcd_fifo_isempty(&vcd->log) || !vcd->output)
+	avr_vcd_writer_t * w = vcd->writer;
+	if (!vcd->output || !w || w->ring_cap == 0)
 		return;
 
-	while (!avr_vcd_fifo_isempty(&vcd->log)) {
-		avr_vcd_log_t l = avr_vcd_fifo_read(&vcd->log);
-		// 1ns base -- 1GHz should be enough
-		uint64_t base = avr_cycles_to_nsec(vcd->avr, l.when - vcd->start);
-
-		/*
-		 * if that trace was seen in this nsec already, we fudge the
-		 * base time to make sure the new value is offset by one nsec,
-		 * to make sure we get at least a small pulse on the waveform.
-		 *
-		 * This is a bit of a fudge, but it is the only way to represent
-		 * very short "pulses" that are still visible on the waveform.
-		 */
-		if (base == oldbase &&
-				(seen & (1 << l.sigindex)))
-			base++;	// this forces a new timestamp
-
-		if (base > oldbase || !seen) {
-			seen = 0;
-			fprintf(vcd->output, "#%" PRIu64  "\n", base);
-			oldbase = base;
+	if (!w->header_written) {
+		if (w->is_fst) {
+			if (_avr_vcd_open_fst(vcd, w, 1) < 0)
+				return;
+		} else {
+			_avr_vcd_write_header(vcd, w, w->comment, 1);
 		}
-		// mark this trace as seen for this timestamp
-		seen |= (1 << l.sigindex);
-		fprintf(vcd->output, "%s\n",
-				l.floating ?
-					_avr_vcd_get_float_signal_text(
-							&vcd->signal[l.sigindex],
-							out) :
-					_avr_vcd_get_signal_text(
-							&vcd->signal[l.sigindex],
-							out, l.value));
 	}
-
-   fflush(vcd->output);
-}
-
-/* Cycle timer for writing queued output. */
-
-static avr_cycle_count_t
-_avr_vcd_timer(
-		struct avr_t * avr,
-		avr_cycle_count_t when,
-		void * param)
-{
-	avr_vcd_t * vcd = param;
-	avr_vcd_flush_log(vcd);
-	return when + vcd->period;
+	size_t idx = w->ring_head;
+	for (size_t i = 0; i < w->ring_count; i++) {
+		const avr_vcd_log_t * l = &w->ring[idx];
+		_avr_vcd_emit_event(vcd, w, l->sigindex, l->when, l->value, l->floating);
+		if (++idx == w->ring_cap)
+			idx = 0;
+	}
+	w->ring_head = 0;
+	w->ring_count = 0;
 }
 
 /* Called for an IRQ that is being recorded. */
@@ -547,21 +772,31 @@ _avr_vcd_notify(
 		return;
 	}
 
-	avr_vcd_log_t l = {
-		.sigindex = irq->irq,
-		.when = vcd->avr->cycle,
-		.value = value,
-		.floating = !!(avr_irq_get_flags(irq) & IRQ_FLAG_FLOATING),
-	};
-	if (avr_vcd_fifo_isfull(&vcd->log)) {
-		AVR_LOG(vcd->avr, LOG_WARNING,
-				"%s FIFO Overload, flushing!\n",
-				__func__);
-		/* Decrease period by a quarter, for next time */
-		vcd->period -= vcd->period >> 2;
-		avr_vcd_flush_log(vcd);
+	avr_vcd_writer_t * w = vcd->writer;
+	int floating = !!(avr_irq_get_flags(irq) & IRQ_FLAG_FLOATING);
+
+	if (w->ring_cap > 0) {
+		avr_vcd_log_t l = {
+			.sigindex = irq->irq,
+			.when = vcd->avr->cycle,
+			.value = value,
+			.floating = floating,
+		};
+		if (w->ring_count == w->ring_cap) {
+			avr_vcd_log_t old = w->ring[w->ring_head];
+			w->init_val[old.sigindex] = old.value;
+			w->init_float[old.sigindex] = old.floating;
+			w->init_known[old.sigindex] = 1;
+			w->ring[w->ring_head] = l;
+			if (++w->ring_head == w->ring_cap)
+				w->ring_head = 0;
+		} else {
+			w->ring[w->ring_count++] = l;
+		}
+		return;
 	}
-	avr_vcd_fifo_write(&vcd->log, l);
+
+	_avr_vcd_emit_event(vcd, w, (uint8_t)irq->irq, vcd->avr->cycle, value, floating);
 }
 
 /* Register an IRQ whose value is to be logged. */
@@ -579,9 +814,16 @@ avr_vcd_add_signal(
 			__FUNCTION__, name);
 		return -1;
 	}
+	if (signal_bit_size < 1 || signal_bit_size > 32) {
+		AVR_LOG(vcd->avr, LOG_ERROR,
+			" %s: invalid signal bit size %d for '%s' (must be 1..32)\n",
+			__FUNCTION__, signal_bit_size, name);
+		return -1;
+	}
 	int index = vcd->signal_count++;
 	avr_vcd_signal_t * s = &vcd->signal[index];
-	strncpy(s->name, name, sizeof(s->name));
+	strncpy(s->name, name, sizeof(s->name) - 1);
+	s->name[sizeof(s->name) - 1] = '\0';
 	s->size = signal_bit_size;
 	s->alias[0] = ' ' + vcd->signal_count;
 	s->alias[1] = 0;
@@ -618,8 +860,6 @@ avr_vcd_start_with_comment(
 	   avr_vcd_t * vcd,
 	   const char *comment)
 {
-	time_t now;
-
 	vcd->start = vcd->avr->cycle;
 	avr_vcd_fifo_reset(&vcd->log);
 
@@ -632,47 +872,58 @@ avr_vcd_start_with_comment(
 	}
 	if (vcd->output)
 		avr_vcd_stop(vcd);
-	if (vcd->filename) {
-		vcd->output = fopen(vcd->filename, "w");
-		if (vcd->output == NULL) {
-			perror(vcd->filename);
-			return -1;
-		}
-	} else {
+	if (!vcd->filename) {
 		if (vcd->text)
 			avr_vcd_connect_signals(vcd);
 		return 0; // Text output.
 	}
 
-    if (comment)
-		fprintf(vcd->output, "$comment %s $end\n", comment);
-	time(&now);
-	fprintf(vcd->output, "$date %s$end\n", ctime(&now));
-	fprintf(vcd->output,
-		"$version Simavr " CONFIG_SIMAVR_VERSION " $end\n");
-	fprintf(vcd->output, "$comment MCU: %s $end\n", vcd->avr->mmcu);
-	fprintf(vcd->output, "$timescale 1ns $end\n");	// 10ns base, aka 100MHz
-	fprintf(vcd->output, "$scope module logic $end\n");
+	avr_vcd_writer_t * w = _avr_vcd_ensure_writer(vcd);
+	if (!w)
+		return -1;
 
-	for (int i = 0; i < vcd->signal_count; i++) {
-		fprintf(vcd->output, "$var wire %d %s %s $end\n",
-			vcd->signal[i].size, vcd->signal[i].alias, vcd->signal[i].name);
+	w->oldbase = 0;
+	w->seen = 0;
+	w->header_written = 0;
+	w->ring_head = 0;
+	w->ring_count = 0;
+	memset(w->init_known, 0, sizeof(w->init_known));
+	free(w->comment);
+	w->comment = comment ? strdup(comment) : NULL;
+
+	w->is_fst = avr_str_ends_with(vcd->filename, ".fst");
+	int comp = AVR_CSTREAM_NONE;
+	if (!w->is_fst && avr_cstream_comp_from_path(vcd->filename, &comp) < 0)
+		return -1;
+
+	vcd->output = fopen(vcd->filename, (w->is_fst || comp != AVR_CSTREAM_NONE) ? "wb" : "w");
+	if (vcd->output == NULL) {
+		perror(vcd->filename);
+		return -1;
 	}
 
-	fprintf(vcd->output, "$upscope $end\n");
-	fprintf(vcd->output, "$enddefinitions $end\n");
-
-	fprintf(vcd->output, "$dumpvars\n");
-	for (int i = 0; i < vcd->signal_count; i++) {
-		avr_vcd_signal_t * s = &vcd->signal[i];
-		char out[48];
-
-		fprintf(vcd->output, "%s\n",
-				_avr_vcd_get_float_signal_text(s, out));
+	if (!w->is_fst && avr_cwriter_attach(&w->cw, vcd->output, comp, AVR_VCD_OUT_BUF_SIZE) < 0) {
+		fclose(vcd->output);
+		vcd->output = NULL;
+		return -1;
 	}
+
+	if (w->ring_cap == 0) {
+		if (w->is_fst) {
+			if (_avr_vcd_open_fst(vcd, w, 0) < 0) {
+				fclose(vcd->output);
+				vcd->output = NULL;
+				return -1;
+			}
+		} else {
+			_avr_vcd_write_header(vcd, w, comment, 0);
+			avr_vcd_flush(vcd);
+			if (vcd->period > 0)
+				avr_cycle_timer_register(vcd->avr, vcd->period, _avr_vcd_timer, vcd);
+		}
+	}
+
 	avr_vcd_connect_signals(vcd);
-	fprintf(vcd->output, "$end\n");
-	avr_cycle_timer_register(vcd->avr, vcd->period, _avr_vcd_timer, vcd);
 	return 0;
 }
 
@@ -694,6 +945,8 @@ avr_vcd_stop(
 	if (vcd->output) {
 		if (!vcd->text)
 			avr_vcd_disconnect_signals(vcd);
+		if (vcd->writer)
+			_avr_vcd_writer_finish(vcd, vcd->writer);
 		fclose(vcd->output);
 	}
 	vcd->output = NULL;

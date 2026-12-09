@@ -25,9 +25,7 @@ SIMAVR_REVISION	= 2
 target	= run_avr
 
 CFLAGS	+= -Werror
-# tracing is useful especialy if you develop simavr core.
-# it otherwise eat quite a bit of few cycles, even disabled
-#CFLAGS	+= -DCONFIG_SIMAVR_TRACE=1
+# Tracing is off by default; enable with BUILD_MODE=trace, BUILD_MODE=debug, or SIMAVR_TRACE=1.
 
 all:
 	$(MAKE) obj config
@@ -36,7 +34,8 @@ all:
 include ../Makefile.common
 
 cores	:= ${wildcard cores/*.c}
-sim		:= ${wildcard sim/sim_*.c} ${wildcard sim/avr_*.c}
+sim		:= ${filter-out $(CORE_OPTIONAL_SRCS), \
+			${wildcard sim/sim_*.c} ${wildcard sim/avr_*.c}} $(CORE_SRCS)
 sim_o 	:= ${patsubst sim/%.c, ${OBJ}/%.o, ${sim}}
 
 VPATH	= cores

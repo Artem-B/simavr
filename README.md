@@ -31,6 +31,18 @@ On Ubuntu, SimAVR is available in the Bionic package source:
 
 Otherwise, `make` is enough to just start using __bin/simavr__. To install the __simavr__ command system-wide, `make install RELEASE=1`.
 
+### Build Options
+
+* `BUILD_MODE` selects optimization and trace flags (default: `release`, matching upstream; unrelated to `RELEASE=1`, which controls install rpath):
+  * `release`: `-O2 -g` (no trace overhead; throughput on Clang 22 / Ryzen 9 5900X, `atmega16 @ 8 MHz`, `run_cycle_limit=10000`, median of 3 runs: `cpu_stress` 173.3 Mcyc/s, `alu_m328p` 174.2 Mcyc/s — matching baseline revision [`13d4ed32`][13d4ed32] at 172.4 / 173.9 Mcyc/s)
+  * `fast`: `-O3 -g` (`cpu_stress` 180.4 Mcyc/s on `orig` core)
+  * `trace`: `-O2 -g -DCONFIG_SIMAVR_TRACE=1`
+  * `debug`: `-O0 -g -DCONFIG_SIMAVR_TRACE=1`
+* `SIMAVR_TRACE=1` enables `CONFIG_SIMAVR_TRACE=1` in any `BUILD_MODE` (e.g., `make BUILD_MODE=fast SIMAVR_TRACE=1`). Note: upstream `test_atmega328p_ivsel` currently hangs when `CONFIG_SIMAVR_TRACE=1` is enabled.
+* `SIMAVR_CORE` selects the execution engine (`orig` by default; `threaded` requires `sim_core_fast.c` and `sljit` requires both `sim_core_fast.c` and `sim_core_sljit.c`, neither of which is present in this tree yet).
+* Clang 22+ `-Werror` compatibility: `-Wno-gcc-install-dir-libstdcxx` is probed with `-Werror=unknown-warning-option` so older Clang and GCC builds remain unaffected.
+* Run `make clean` (with the same `CC` if overriding the compiler) when switching `BUILD_MODE`, `SIMAVR_CORE`, or `SIMAVR_TRACE`.
+
 Supported IOs
 --------------
 * _eeprom_
@@ -167,3 +179,5 @@ And this is a gtkwave trace of what the firmware is doing. You can zoom in, meas
 in gtkwave, select traces to see etc.
 
 Quite a few other examples are available!
+
+[13d4ed32]: https://github.com/buserror/simavr/commit/13d4ed32433ad7a37bb757b7e0f7dbb5373396c0

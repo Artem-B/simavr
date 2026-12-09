@@ -30,7 +30,7 @@ CPPFLAGS += -DSIMAVR_INTERNAL
 
 all:
 	$(MAKE) obj config
-	$(MAKE) libsimavr ${target}
+	$(MAKE) libsimavr ${target} simavr_trace_dump simavr_log_dump
 
 include ../Makefile.common
 
@@ -90,8 +90,20 @@ ${target}	: ${OBJ}/${target}.elf
 	ln -sf $< $@
 #endif
 
+${OBJ}/simavr_trace_dump.elf	: libsimavr
+${OBJ}/simavr_trace_dump.elf	: ${OBJ}/simavr_trace_dump.o
+
+simavr_trace_dump	: ${OBJ}/simavr_trace_dump.elf
+	ln -sf $< $@
+
+${OBJ}/simavr_log_dump.elf	: libsimavr
+${OBJ}/simavr_log_dump.elf	: ${OBJ}/simavr_log_dump.o
+
+simavr_log_dump	: ${OBJ}/simavr_log_dump.elf
+	ln -sf $< $@
+
 clean: clean-${OBJ}
-	rm -rf ${target} *.a *.so *.exe
+	rm -rf ${target} simavr_trace_dump simavr_log_dump *.a *.so *.exe
 	rm -f sim_core_*.h
 
 # Convenient target: run the tests.
@@ -118,6 +130,8 @@ ifeq (${shell uname}, Linux)
 endif
 	$(MKDIR) $(DESTDIR)/bin
 	$(INSTALL) ${OBJ}/${target}.elf $(DESTDIR)/bin/simavr
+	$(INSTALL) ${OBJ}/simavr_trace_dump.elf $(DESTDIR)/bin/simavr_trace_dump
+	$(INSTALL) ${OBJ}/simavr_log_dump.elf $(DESTDIR)/bin/simavr_log_dump
 
 # Needs 'fpm', oneline package manager. Install with 'gem install fpm'
 # This generates 'mock' debian files, without all the policy, scripts

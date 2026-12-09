@@ -26,6 +26,7 @@
 #include <ctype.h>
 #include "sim_avr.h"
 #include "sim_core.h"
+#include "sim_trace.h"
 #include "sim_gdb.h"
 #include "avr_flash.h"
 #include "avr_watchdog.h"
@@ -876,6 +877,12 @@ run_one_again:
 		STATE("CRASH\n");
 		crash(avr);
 		return 0;
+	}
+
+	if (unlikely(avr->bin_trace != NULL)) {
+		avr_trace_record_fast((avr_trace_t *)avr->bin_trace,
+				avr->cycle, avr->pc, _avr_sp_get(avr),
+				avr_trace_pack_sreg(avr->sreg));
 	}
 
 	uint32_t		opcode = _avr_flash_read16le(avr, avr->pc);

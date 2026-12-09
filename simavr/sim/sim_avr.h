@@ -432,6 +432,8 @@ typedef struct avr_t {
 	void *				decode_cache;		// optional pre-decoded flash cache (sim_core_fast)
 	void *				jit_state;			// optional JIT state (sim_core_sljit)
 	avr_cycle_count_t	jit_end_cycle;		// cycle deadline during active JIT execution
+	void *				bin_trace;			// optional binary instruction trace (sim_trace)
+	void *				binlog;				// optional structured binary AVR_LOG (sim_log)
 } avr_t;
 
 

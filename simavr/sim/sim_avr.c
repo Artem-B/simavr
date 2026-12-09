@@ -32,6 +32,8 @@
 #include "sim_gdb.h"
 #include "avr_uart.h"
 #include "sim_vcd_file.h"
+#include "sim_trace.h"
+#include "sim_log.h"
 #include "avr/avr_mcu_section.h"
 
 #define AVR_KIND_DECL
@@ -200,6 +202,10 @@ avr_terminate(
 		avr_vcd_close(avr->vcd);
 		avr->vcd = NULL;
 	}
+	if (avr->bin_trace)
+		avr_trace_close(avr);
+	if (avr->binlog)
+		avr_binlog_close(avr);
 	avr_deallocate_ios(avr);
 
 	avr_core_invalidate_decode_cache(avr);

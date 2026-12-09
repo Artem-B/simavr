@@ -1569,6 +1569,7 @@ static inline sljit_sw avr_jit_io_finish(avr_t * avr, avr_cycle_count_t cur,
 #if CONFIG_SIMAVR_TRACE
 				 avr->trace ||
 #endif
+				 avr->bin_trace != NULL ||
 				 (jit && jit->pending_invalidate))) {
 		avr->jit_end_cycle = cur + insn_cyc;
 		if (jit)

@@ -34,7 +34,6 @@
 
 #include "sim_elf.h"
 #include "sim_hex.h"
-#include "sim_core.h"
 
 #ifdef HAVE_LIBELF
 #include <libelf.h>
@@ -258,7 +257,6 @@ avr_load_firmware(
 		switch (chunk->type) {
 		case FLASH:
 			do_chunk(chunk, avr->flash, avr->flashend + 1, &avr->codeend);
-			avr_core_invalidate_decode_cache(avr);
 			break;
 		case DATA:
 			do_chunk(chunk, avr->data + avr->ioend, avr->ramend + 1 - avr->ioend,
@@ -430,6 +428,10 @@ avr_load_firmware(
 				}
 		}
 	}
+	if (firmware->vcd_ring_events &&
+		avr_vcd_set_ring_buffer(avr->vcd, firmware->vcd_ring_events) < 0)
+		AVR_LOG(avr, LOG_ERROR, "ELF: %s: failed to allocate VCD ring (%zu events)\n",
+				__FUNCTION__, firmware->vcd_ring_events);
 	// if the firmware has specified a command register, do NOT start the trace here
 	// the firmware probably knows best when to start/stop it
 	if (!firmware->command_register_addr) {
@@ -437,7 +439,9 @@ avr_load_firmware(
 
 		snprintf(buf, sizeof buf, "Firmware: %s MCU: %s",
 				 firmware->file_name, firmware->mmcu);
-		avr_vcd_start_with_comment(avr->vcd, buf);
+		if (avr_vcd_start_with_comment(avr->vcd, buf) < 0)
+			AVR_LOG(avr, LOG_ERROR, "ELF: %s: failed to start VCD trace '%s'\n",
+					__FUNCTION__, avr->vcd->filename ? avr->vcd->filename : "");
 	}
 	free(firmware->file_name);
 }

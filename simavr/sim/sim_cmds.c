@@ -186,6 +186,7 @@ _simavr_cmd_exit_code_0(
 		uint8_t v,
 		void * param)
 {
+	avr_terminate(avr);
 	exit(0);
 	return 0; //we never execute this, but it prevents a compiler warning
 }
@@ -196,6 +197,7 @@ _simavr_cmd_exit_code_1(
 		uint8_t v,
 		void * param)
 {
+	avr_terminate(avr);
 	exit(1);
 	return 0; //we never execute this, but it prevents a compiler warning
 }

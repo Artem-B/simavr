@@ -5,6 +5,8 @@ obj-*
 simavr/simavr
 simavr/run_avr
 simavr/run_avr.exe
+simavr/simavr_trace_dump
+simavr/simavr_log_dump
 *.a
 .tags*
 ._*

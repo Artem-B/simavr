@@ -2,6 +2,7 @@
 	run_avr.c
 
 	Copyright 2008, 2010 Michel Pollet <buserror@gmail.com>
+	Copyright 2026 Artem Belevich <artemb@gmail.com>
 
  	This file is part of simavr.
 
@@ -31,6 +32,10 @@
 #include "sim_gdb.h"
 #include "sim_hex.h"
 #include "sim_vcd_file.h"
+#include "sim_cstream.h"
+#include "sim_trace.h"
+#include "sim_log.h"
+#include "sim_utils.h"
 
 #include "sim_core_decl.h"
 
@@ -57,8 +62,16 @@ display_usage(
 #endif //CONFIG_SIMAVR_TRACE
 	 "       [-ti <vector>]       Add traces for IRQ vector <vector>\n"
 	 "       [--input|-i <file>]  A VCD file to use as input signals\n"
-	 "       [--output|-o <file>] A VCD file to save traced signals\n"
+	 "       [--output|-o <file>] A waveform file to save traced signals (.vcd, .vcd.zst, .vcd.gz, .fst)\n"
 	 "                             or \"--output -\" shows them as text\n"
+	 "       [--vcd-ring <N>]     Keep only the last N VCD events in a ring buffer\n"
+	 "       [--bin-trace <file>] Fast binary instruction trace (.simtrace, .simtrace.zst, .simtrace.gz)\n"
+	 "       [--bin-trace-ring <N>] Keep only the last N instructions in a ring buffer\n"
+	 "       [--bin-trace-pc <min:max>] Filter binary trace by byte PC range\n"
+	 "       [--bin-trace-cycles <min:max>] Filter binary trace by cycle range\n"
+	 "       [--bin-log <file>]   Structured binary AVR_LOG (.simlog, .simlog.zst, .simlog.gz)\n"
+	 "       [--bin-log-ring <N>] Keep only the last N binary log entries in a ring buffer\n"
+	 "       [--bin-log-mirror <L>] Also mirror log level <= L to terminal (default 2=ERROR, 0=off)\n"
 	 "       [--add-trace|-at     Add signal to be included in VCD output:\n"
 	 "                             <name=[portpin|irq|trace]@addr/mask>] or\n"
 	 "                             <name=[sram8|sram16]@addr>] or\n"
@@ -126,6 +139,14 @@ main(
 	int trace_vectors[8] = {0};
 	int trace_vectors_count = 0;
 	const char *vcd_input = NULL;
+	const char *bin_trace_path = NULL;
+	size_t bin_trace_ring = 0;
+	uint32_t bin_trace_pc_min = 0, bin_trace_pc_max = UINT32_MAX;
+	uint64_t bin_trace_cyc_min = 0, bin_trace_cyc_max = UINT64_MAX;
+	int bin_trace_has_filter = 0;
+	const char *bin_log_path = NULL;
+	size_t bin_log_ring = 0;
+	int bin_log_mirror = LOG_ERROR;
 
 	if (argc == 1)
 		display_usage(basename(argv[0]));
@@ -162,10 +183,68 @@ main(
 				fprintf(stderr, "%s: missing mandatory argument for %s.\n", argv[0], argv[pi]);
 				exit(1);
 			}
-			if (argv[++pi][0] == '-' && !argv[pi][1])
+			if (argv[++pi][0] == '-' && !argv[pi][1]) {
 				f.text_trace = 1;
-			else
+			} else {
+				int dummy_comp = 0;
 				snprintf(f.tracename, sizeof(f.tracename), "%s", argv[pi]);
+				if (!avr_str_ends_with(f.tracename, ".fst") &&
+					avr_cstream_comp_from_path(f.tracename, &dummy_comp) < 0)
+					exit(1);
+			}
+		} else if (!strcmp(argv[pi], "--vcd-ring")) {
+			uint64_t val = 0;
+			if (pi + 1 >= argc || avr_parse_u64(argv[++pi], &val) < 0 || val == 0 || val > SIZE_MAX) {
+				fprintf(stderr, "%s: invalid argument for --vcd-ring (expected >= 1)\n", argv[0]);
+				exit(1);
+			}
+			f.vcd_ring_events = (size_t)val;
+		} else if (!strcmp(argv[pi], "--bin-trace")) {
+			if (pi + 1 >= argc)
+				display_usage(basename(argv[0]));
+			bin_trace_path = argv[++pi];
+		} else if (!strcmp(argv[pi], "--bin-trace-ring")) {
+			uint64_t val = 0;
+			if (pi + 1 >= argc || avr_parse_u64(argv[++pi], &val) < 0 || val == 0 || val > SIZE_MAX) {
+				fprintf(stderr, "%s: invalid argument for --bin-trace-ring (expected >= 1)\n", argv[0]);
+				exit(1);
+			}
+			bin_trace_ring = (size_t)val;
+		} else if (!strcmp(argv[pi], "--bin-trace-pc")) {
+			uint64_t lo = 0, hi = UINT32_MAX;
+			if (pi + 1 >= argc || avr_parse_range_u64(argv[++pi], &lo, &hi, UINT32_MAX) < 0) {
+				fprintf(stderr, "%s: invalid --bin-trace-pc range (expected min:max)\n", argv[0]);
+				exit(1);
+			}
+			bin_trace_pc_min = (uint32_t)lo;
+			bin_trace_pc_max = (uint32_t)hi;
+			bin_trace_has_filter = 1;
+		} else if (!strcmp(argv[pi], "--bin-trace-cycles")) {
+			if (pi + 1 >= argc || avr_parse_range_u64(argv[++pi],
+					&bin_trace_cyc_min, &bin_trace_cyc_max, UINT64_MAX) < 0) {
+				fprintf(stderr, "%s: invalid --bin-trace-cycles range (expected min:max)\n", argv[0]);
+				exit(1);
+			}
+			bin_trace_has_filter = 1;
+		} else if (!strcmp(argv[pi], "--bin-log")) {
+			if (pi + 1 >= argc)
+				display_usage(basename(argv[0]));
+			bin_log_path = argv[++pi];
+		} else if (!strcmp(argv[pi], "--bin-log-ring")) {
+			uint64_t val = 0;
+			if (pi + 1 >= argc || avr_parse_u64(argv[++pi], &val) < 0 || val == 0 || val > SIZE_MAX) {
+				fprintf(stderr, "%s: invalid argument for --bin-log-ring (expected >= 1)\n", argv[0]);
+				exit(1);
+			}
+			bin_log_ring = (size_t)val;
+		} else if (!strcmp(argv[pi], "--bin-log-mirror")) {
+			uint64_t val = 0;
+			if (pi + 1 >= argc || avr_parse_u64(argv[++pi], &val) < 0 || val > LOG_DEBUG) {
+				fprintf(stderr, "%s: invalid --bin-log-mirror level (expected 0..%d)\n",
+						argv[0], LOG_DEBUG);
+				exit(1);
+			}
+			bin_log_mirror = (int)val;
 		} else if (!strcmp(argv[pi], "-t") ||
 				   !strcmp(argv[pi], "--trace")) {
 #ifdef CONFIG_SIMAVR_TRACE
@@ -318,12 +397,33 @@ main(
 	avr_init(avr);
 	if (list_irqs)
 		list_all_irqs(f.mmcu);        // Does not return.
+	if ((bin_trace_ring || bin_trace_has_filter) && !bin_trace_path) {
+		fprintf(stderr, "%s: --bin-trace-ring/--bin-trace-pc/--bin-trace-cycles require --bin-trace\n",
+				argv[0]);
+		exit(1);
+	}
+	if (bin_log_ring && !bin_log_path) {
+		fprintf(stderr, "%s: --bin-log-ring requires --bin-log\n", argv[0]);
+		exit(1);
+	}
+
 	avr->log = (log > LOG_TRACE ? LOG_TRACE : log);
+	if (bin_log_path) {
+		if (!avr_binlog_open(avr, bin_log_path, bin_log_ring, bin_log_mirror)) {
+			fprintf(stderr, "%s: Failed to open binary log '%s'\n", argv[0], bin_log_path);
+			exit(1);
+		}
+	}
 #ifdef CONFIG_SIMAVR_TRACE
 	avr->trace = trace;
 #endif //CONFIG_SIMAVR_TRACE
 
 	avr_load_firmware(avr, &f);
+	if (avr->vcd && !f.text_trace && !f.command_register_addr && !avr->vcd->output) {
+		fprintf(stderr, "%s: Failed to open waveform output '%s'\n",
+				argv[0], avr->vcd->filename ? avr->vcd->filename : "");
+		exit(1);
+	}
 	if (f.flashbase) {
 		printf("Attempted to load a bootloader at %04x\n", f.flashbase);
 		avr->pc = f.flashbase;
@@ -338,6 +438,16 @@ main(
 		if (avr_vcd_init_input(avr, vcd_input, &input)) {
 			fprintf(stderr, "%s: Warning: VCD input file %s failed\n", argv[0], vcd_input);
 		}
+	}
+	if (bin_trace_path) {
+		avr_trace_t * bt = avr_trace_open(avr, bin_trace_path, bin_trace_ring);
+		if (!bt) {
+			fprintf(stderr, "%s: Failed to open binary trace '%s'\n", argv[0], bin_trace_path);
+			exit(1);
+		}
+		if (bin_trace_has_filter)
+			avr_trace_set_filter(bt, bin_trace_pc_min, bin_trace_pc_max,
+								 bin_trace_cyc_min, bin_trace_cyc_max);
 	}
 
 	// even if not setup at startup, activate gdb if crashing

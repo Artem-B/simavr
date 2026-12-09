@@ -31,6 +31,7 @@
 #include "sim_avr.h"
 #include "sim_core.h"
 #include "sim_jit.h"
+#include "sim_trace.h"
 #include "sim_gdb.h"
 #include "avr_flash.h"
 #include "avr_watchdog.h"
@@ -519,6 +520,8 @@ _avr_build_decode_cache(avr_t * avr, const void * const * op_table)
 	 * Second pass: fuse common adjacent 16-bit instruction pairs into
 	 * macro-ops in cache[w] while leaving cache[w + 1] untouched so any
 	 * branch/jump/skip targeting w + 1 still executes standalone.
+	 * Skip fusion while binary instruction tracing is active so every
+	 * instruction is recorded individually.
 	 */
 	enum { FUSE_BR, FUSE_PACK2, FUSE_R_FROM_D, FUSE_LDI_EOR };
 	static const struct {
@@ -558,7 +561,7 @@ _avr_build_decode_cache(avr_t * avr, const void * const * op_table)
 		{ OP_POP,  OP_POP,  OP_POP_PAIR,  FUSE_R_FROM_D, -1 },
 	};
 
-	for (uint32_t w = 0; w + 1 < flash_words; w++) {
+	for (uint32_t w = 0; !avr->bin_trace && w + 1 < flash_words; w++) {
 		avr_decoded_insn_t * a = &cache[w];
 		const avr_decoded_insn_t * b = &cache[w + 1];
 		const void * ha = a->handler;
@@ -639,6 +642,7 @@ avr_run_one(avr_t * avr)
 		!avr->io[sp_io].w.c && !avr->io[sp_io].irq &&
 		!avr->io[sp_io + 1].w.c && !avr->io[sp_io + 1].irq;
 
+	avr_trace_t * const bin_trace = (avr_trace_t *)avr->bin_trace;
 	/*
 	 * When interrupt_state != 0, execute a single instruction before returning
 	 * to avr_service_interrupts() so pure dispatches need not test it per-op.
@@ -665,6 +669,15 @@ avr_run_one(avr_t * avr)
 	   !avr->io[AVR_DATA_TO_IO(sp)].irq && \
 	   !avr->io[AVR_DATA_TO_IO((sp) - 1)].irq)))
 
+#define RECORD_BIN_TRACE(cyc, cur_ip) do { \
+	if (unlikely(bin_trace != NULL)) { \
+		avr_trace_record_fast(bin_trace, (cyc), \
+			(uint32_t)((cur_ip) - base) << 1, \
+			(uint16_t)(data[R_SPL] | ((uint16_t)data[R_SPH] << 8)), \
+			avr_trace_pack_sreg(sreg)); \
+	} \
+} while (0)
+
 #define DISPATCH_FUSED(cyc, next_ip, last_ip) do { \
 	rem -= (cyc); \
 	if (unlikely(rem <= 0)) { \
@@ -673,6 +686,7 @@ avr_run_one(avr_t * avr)
 		return (uint32_t)((next_ip) - base) << 1; \
 	} \
 	ip = (next_ip); \
+	RECORD_BIN_TRACE(end_cycle - (avr_cycle_count_t)rem, ip); \
 	__asm__ volatile("" : "+r"(ip) : "i"(__LINE__)); \
 	goto *ip->handler; \
 } while (0)
@@ -720,6 +734,7 @@ avr_run_one(avr_t * avr)
 				 _new_rem <= _c || \
 				 avr->interrupt_state != 0 || \
 				 avr->decode_cache != base || \
+				 avr->bin_trace != bin_trace || \
 				 _AVR_TRACE_ACTIVE(avr))) { \
 		return _npc; \
 	} \
@@ -733,7 +748,7 @@ avr_run_one(avr_t * avr)
 
 jit_reenter:
 #if SIMAVR_HAVE_JIT
-	if (likely(!has_gdb && !has_sram_tp && rem > 2)) {
+	if (likely(!has_gdb && !has_sram_tp && !bin_trace && rem > 2)) {
 		uint32_t _jw = (uint32_t)(ip - base);
 		if (likely(_jw < flash_words) && avr_jit_should_try(avr, _jw)) {
 			int64_t _jrem = rem;
@@ -749,6 +764,7 @@ jit_reenter:
 			}
 			if (unlikely(rem <= 0 || avr->state != cpu_Running ||
 						 avr->interrupt_state != 0 || avr->decode_cache != base ||
+						 avr->bin_trace != NULL ||
 						 _AVR_TRACE_ACTIVE(avr))) {
 				avr->pc = _jw << 1;
 				avr->cycle = end_cycle - (avr_cycle_count_t)rem;
@@ -758,6 +774,7 @@ jit_reenter:
 		}
 	}
 #endif
+	RECORD_BIN_TRACE(end_cycle - (avr_cycle_count_t)rem, ip);
 	goto *ip->handler;
 
 op_nop:
@@ -1796,6 +1813,7 @@ op_oob:
 #undef FAST_RAM_READ_OK
 #undef FAST_RAM_WRITE_OK
 #undef FAST_SP_PUSH2_OK
+#undef RECORD_BIN_TRACE
 #undef DISPATCH_PURE
 #undef DISPATCH_FUSED
 #undef DISPATCH_FUSED_BR

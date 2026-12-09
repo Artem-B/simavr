@@ -42,6 +42,7 @@ extern "C" {
 #define AVR_SEGMENT_OFFSET_LOCK   0x00830000
 #define AVR_SEGMENT_OFFSET_LAST   0x00840000
 
+#include <stddef.h>
 #include "sim_avr.h"
 
 /* The contents of a firmware file are held as a list of chunks. */
@@ -66,6 +67,7 @@ typedef struct elf_firmware_t {
 	char		tracename[128];	// trace filename
 	int			text_trace;     // Tracing as test output.
 	uint32_t	traceperiod;
+	size_t		vcd_ring_events;// If >0, use circular VCD tail ring buffer
 	int			tracecount;
 	struct {
 		uint8_t kind;

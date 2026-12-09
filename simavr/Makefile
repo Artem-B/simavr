@@ -35,9 +35,31 @@ all:
 include ../Makefile.common
 
 cores	:= ${wildcard cores/*.c}
+SLJIT_ENABLED := $(if $(and $(filter sljit,$(SIMAVR_CORE)),$(if $(TRACE_CPPFLAGS),,1)),1)
 sim		:= ${filter-out $(CORE_OPTIONAL_SRCS), \
-			${wildcard sim/sim_*.c} ${wildcard sim/avr_*.c}} $(CORE_SRCS)
+			${wildcard sim/sim_*.c} ${wildcard sim/avr_*.c}} \
+			$(if $(SLJIT_ENABLED),$(CORE_SRCS),$(filter-out sim/sim_core_sljit.c,$(CORE_SRCS)))
+ifeq ($(SLJIT_ENABLED),1)
+SLJIT_DIR	?= ../third_party/sljit/sljit_src
+SLJIT_SRC	:= $(if $(wildcard $(SLJIT_DIR)/sljitLir.c),$(SLJIT_DIR),$(SLJIT_DIR)/sljit_src)
+ifneq ($(MAKECMDGOALS),clean)
+ifeq ($(wildcard $(SLJIT_SRC)/sljitLir.c),)
+$(error SLJIT sources not found at '$(SLJIT_DIR)' (run 'git submodule update --init third_party/sljit' or set SLJIT_DIR=/path/to/sljit_src))
+endif
+endif
+endif
 sim_o 	:= ${patsubst sim/%.c, ${OBJ}/%.o, ${sim}}
+ifeq ($(SLJIT_ENABLED),1)
+sim_o		+= ${OBJ}/sljitLir.o
+${OBJ}/sim_core_sljit.o ${OBJ}/sljitLir.o: CFLAGS += -I$(SLJIT_SRC) -DSLJIT_CONFIG_AUTO=1 -DSLJIT_DEBUG=0 -DSLJIT_VERBOSE=0
+${OBJ}/sljitLir.o: CFLAGS += -Wno-error -fvisibility=hidden
+
+${OBJ}/sljitLir.o: $(SLJIT_SRC)/sljitLir.c | ${OBJ}
+ifneq ($(E),)
+	@echo CC $<
+endif
+	${E}$(CC) $(CPPFLAGS) $(CFLAGS) -MMD $< -c -o $@
+endif
 
 VPATH	= cores
 VPATH	+= sim

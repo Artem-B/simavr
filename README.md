@@ -52,12 +52,12 @@ By default (`SIMAVR_CORE=orig`), _simavr_ builds the upstream switch-based inter
 Key characteristics compared to stock `SIMAVR_CORE=orig`:
 * **Pre-decoded dispatch & macro-op fusion**: Lazily decodes flash into a flat computed-goto table and fuses common adjacent 16-bit instruction pairs (compare/decrement/mask + branch, 16-bit `ADD+ADC`/`SUB+SBC`/`SUBI+SBCI`/`CP+CPC`, `LDI+LDI`, `LDI+EOR`, `LSR+ROR`, `PUSH`/`POP` pairs, and skip+`RJMP` loops) while keeping each second word decodable standalone for branch targets and cycle-limit boundaries.
 * **Fast-path memory & stack access**: Inlines unhooked SRAM and stack operations and falls back to the standard IO/watchpoint/IRQ paths whenever callbacks, GDB, or tracepoints are active.
-* **Compatibility**: Bit-exact and cycle-exact with `SIMAVR_CORE=orig` across single-step (`run_cycle_limit = 1`) and batched execution (`run_cycle_limit > 1`). The decode cache is automatically invalidated on `avr_reset()`, `avr_loadcode()`, `avr_load_firmware()`, SPM flash erase/write, and GDB flash writes; callers that mutate `avr->flash` directly after execution begins should call `avr_core_invalidate_decode_cache(avr)`. Builds with `BUILD_MODE=trace` or `BUILD_MODE=debug` (where `CONFIG_SIMAVR_TRACE` is enabled) automatically fall back to `sim_core.c`.
+* **Compatibility**: Bit-exact and cycle-exact with `SIMAVR_CORE=orig` across single-step (`run_cycle_limit = 1`) and batched execution (`run_cycle_limit > 1`). The decode cache is automatically invalidated on `avr_reset()`, `avr_loadcode()`, `avr_load_firmware()`, SPM flash erase/write, and GDB flash writes; callers that mutate `avr->flash` directly after execution begins should call `avr_core_invalidate_decode_cache(avr)`. Under `BUILD_MODE=trace`/`debug` (`CONFIG_SIMAVR_TRACE=1`), execution stays on the fast core whenever `avr->trace == 0` and dynamically switches to `sim_core.c`'s tracing decoder while `avr->trace != 0`.
 * **Performance**: Removes per-instruction bit-field decoding and improves indirect-branch prediction (`BUILD_MODE=release` `-O2`, Clang 22, Ryzen 9 5900X, `run_cycle_limit=10000`, median of 3 runs): `cpu_stress` 592.2 Mcyc/s (**3.43x** vs. [`13d4ed32`][13d4ed32] 172.4, **2.25x** vs. optimized `orig` 262.7), `alu_m328p` 555.3 Mcyc/s (**3.19x** vs. [`13d4ed32`][13d4ed32]), `alu_m128` 380.9 Mcyc/s (**2.14x** vs. [`13d4ed32`][13d4ed32]), and timer/I/O `io_timer` 315.5 Mcyc/s (**2.40x** vs. [`13d4ed32`][13d4ed32] 131.5, **1.75x** vs. optimized `orig` 180.4).
 
 ### Optional SLJIT JIT Core (`SIMAVR_CORE=sljit`)
 
-For higher simulation throughput in non-trace builds (`BUILD_MODE=release` or `fast`, `CONFIG_SIMAVR_TRACE=0`), `simavr` includes an optional portable basic-block / superblock micro-JIT (`simavr/sim/sim_core_sljit.c`) built on [SLJIT](https://github.com/zherczeg/sljit). SLJIT is not required, compiled, or linked when using the default `orig` or `threaded` cores.
+For higher simulation throughput, `simavr` includes an optional portable basic-block / superblock micro-JIT (`simavr/sim/sim_core_sljit.c`) built on [SLJIT](https://github.com/zherczeg/sljit). SLJIT is not required, compiled, or linked when using the default `orig` or `threaded` cores.
 
 Initialize the optional submodule once, then clean and build with `SIMAVR_CORE=sljit` (`make clean` is needed when switching `SIMAVR_CORE` in an already-built tree):
 
@@ -77,7 +77,7 @@ make SIMAVR_CORE=sljit BUILD_MODE=release SLJIT_DIR=/path/to/sljit_src
 Key properties:
 * **Run-cycle slice requirement**: `avr->run_cycle_limit` defaults to `1` in `simavr`, and the JIT only enters when the remaining cycle budget exceeds 2 cycles (`rem > 2`). Embedding hosts must raise `avr->run_cycle_limit` (for example to `10000`) for JIT execution to engage; at the default limit of `1`, execution stays in the interpreter.
 * **Portability**: Uses portable SLJIT LIR (no hand-written host assembly); verified on x86-64 and x86-32 (other SLJIT targets such as ARM64, RISC-V, PPC, MIPS, LoongArch, s390x, and ARM32 are supported by SLJIT LIR but untested in CI).
-* **Automatic fallback & cache invalidation**: Transparently falls back to the interpreter for trace/debug builds (`CONFIG_SIMAVR_TRACE=1`), GDB sessions, SRAM tracepoints, `SPM`/self-programming, unsupported/side-effecting opcodes (`RETI`, `SLEEP`, `ELPM`, etc.), or hosts that disallow executable `mmap`. Compiled code is automatically invalidated on flash writes (`SPM`), reset, GDB watchpoints, and dynamic I/O hook/IRQ registration.
+* **Automatic fallback & cache invalidation**: Transparently falls back to the interpreter when `avr->trace != 0` or binary instruction tracing (`avr->bin_trace`) is active, as well as for GDB sessions, SRAM tracepoints, `SPM`/self-programming, unsupported/side-effecting opcodes (`RETI`, `SLEEP`, `ELPM`, etc.), or hosts that disallow executable `mmap`. Compiled code is automatically invalidated on flash writes (`SPM`), reset, GDB watchpoints, and dynamic I/O hook/IRQ registration.
 * **Performance vs. [`13d4ed32`][13d4ed32]**: Preserves bit-exact and cycle-exact equivalence with `orig`/`threaded` (`BUILD_MODE=release` `-O2`, Clang 22, Ryzen 9 5900X, `run_cycle_limit=10000`, median of 3 runs): `cpu_stress` 972.1 Mcyc/s (**5.64x** vs. [`13d4ed32`][13d4ed32] 172.4, **3.70x** vs. optimized `orig` 262.7, **1.64x** vs. `threaded` 592.2), `alu_m328p` 809.4 Mcyc/s (**4.65x** vs. [`13d4ed32`][13d4ed32]), `alu_m128` 483.2 Mcyc/s (**2.71x** vs. [`13d4ed32`][13d4ed32]), and timer/I/O `io_timer` 447.6 Mcyc/s (**3.40x** vs. [`13d4ed32`][13d4ed32] 131.5, **1.42x** vs. `threaded` 315.5); `BUILD_MODE=fast` (`-O3`) measures 945.1 / 789.4 / 473.9 Mcyc/s on `cpu_stress` / `alu_m328p` / `alu_m128`.
 
 Supported IOs
@@ -117,8 +117,8 @@ Emulated Cores (very easy to add new ones!)
 Extras:
 -------
 * fully working _gdb_ support including some pretty cool “passive modes”.
-* There is also very easy support for “VCD” (Value Change Dump) that can be visualized 
-graphically as “waveforms” with tools like _gtkwave_ (see below).
+* There is also very easy support for “VCD” (Value Change Dump), compressed VCD (`.vcd.zst`/`.vcd.gz`), and native binary FST (`.fst`) waveforms for tools like _gtkwave_ (see below and [Fast Tracing & Logging](doc/TRACING.md)).
+* Fast binary instruction tracing (`--bin-trace` / `simavr_trace_dump`, 10–47x faster and up to 2,450x smaller on disk than [`13d4ed32`][13d4ed32] text `avr->trace`), structured binary `AVR_LOG` capture (`--bin-log` / `simavr_log_dump`, up to 48x faster than `std_logger`), native `.fst` waveforms (3.6x faster and 8.4–106x smaller than [`13d4ed32`][13d4ed32] `.vcd`), and in-memory circular tail ring buffers (see [doc/TRACING.md](doc/TRACING.md)).
 * You can even source your own VCD files (for example from your logic analyzer) and feed them into your simulation.
 * There are a few examples of real life firmwares running on simavr, including OpenGL rendering of the display…
 * There is some support for _Arduino_
@@ -146,6 +146,7 @@ Documentation And Further Information
 
 * [Introduction](https://htmlpreview.github.io/?https://raw.githubusercontent.com/buserror/simavr/refs/heads/master/doc/Intro.html)
 * [Manual / Developer Guide](doc/manual/manual.pdf?raw=true)
+* [Fast Tracing, Waveforms & Binary Logging](doc/TRACING.md)
 * [Examples](examples)
 * [Mailing List](https://groups.google.com/g/simavr)
 * IRC: _#simavr_ on Libera Chat
@@ -194,7 +195,10 @@ And when the file is loaded in gtkwave, you see:
 ![gtkwave](doc/img/gtkwave1.png)
 
 You get a very precise timing breakdown of any change that you add to the trace, down
-to the AVR cycle. 
+to the AVR cycle. For compressed VCD (`.vcd.zst`/`.vcd.gz`), native binary `.fst`
+waveforms, circular tail buffers (`--vcd-ring`), binary instruction tracing
+(`--bin-trace`), and structured binary logging (`--bin-log`), see
+[doc/TRACING.md](doc/TRACING.md).
 
 Example:
 --------

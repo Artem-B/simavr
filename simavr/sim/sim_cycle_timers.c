@@ -116,15 +116,12 @@ static avr_cycle_timer_slot_p
 avr_cycle_timer_detach(
 		avr_cycle_timer_pool_t * pool,
 		avr_cycle_timer_t timer,
-		void * param,
-		int * was_head)
+		void * param)
 {
 	avr_cycle_timer_slot_p t = pool->timer, last = NULL;
 	while (t) {
 		if (t->timer == timer && t->param == param) {
 			DETACH(pool->timer, last, t);
-			if (was_head)
-				*was_head = (last == NULL);
 			return t;
 		}
 		last = t;
@@ -143,7 +140,7 @@ avr_cycle_timer_register(
 	avr_cycle_timer_pool_t * pool = &avr->cycle_timers;
 
 	// Detach existing slot if already scheduled so we can reuse it directly
-	avr_cycle_timer_slot_p t = avr_cycle_timer_detach(pool, timer, param, NULL);
+	avr_cycle_timer_slot_p t = avr_cycle_timer_detach(pool, timer, param);
 	if (!t) {
 		t = pool->timer_free;
 		if (unlikely(!t)) {
@@ -175,12 +172,12 @@ avr_cycle_timer_cancel(
 		void * param)
 {
 	avr_cycle_timer_pool_t * pool = &avr->cycle_timers;
-	int was_head = 0;
+	avr_cycle_timer_slot_p head = pool->timer;
 
-	avr_cycle_timer_slot_p t = avr_cycle_timer_detach(pool, timer, param, &was_head);
+	avr_cycle_timer_slot_p t = avr_cycle_timer_detach(pool, timer, param);
 	if (t) {
 		QUEUE(pool->timer_free, t);
-		if (was_head)
+		if (t == head)
 			avr_cycle_timer_reset_sleep_run_cycles_limited(avr);
 	}
 }

@@ -80,9 +80,6 @@ avr_ioport_update_irqs(
 {
 	avr_t * avr = p->io.avr;
 	uint8_t ddr = avr->data[p->r_ddr];
-	uint8_t port = avr->data[p->r_port];
-	uint8_t pull_mask = p->external.pull_mask;
-	uint8_t pull_val = p->external.pull_value;
 	avr_irq_t * irqs = p->io.irq;
 
 	// Set the PORT value if the pin is marked as output
@@ -90,28 +87,34 @@ avr_ioport_update_irqs(
 	// otherwise, if the PORT pin was 1 to indicate an
 	// internal pullup, set that.
 
-	uint8_t active = ddr;
-	uint8_t out_vals = port & ddr;
-	if (!avr->options.no_pullups) {
-		uint8_t ext_in = pull_mask & ~ddr;
-		active |= ext_in;
-		out_vals |= pull_val & ext_in;
-		if (!p->pud.reg || avr_regbit_get(avr, p->pud) == 0) {
-			uint8_t int_pull = port & ~(ddr | pull_mask);
-			active |= int_pull;
-			out_vals |= int_pull;
+	uint8_t done = 0;
+	for (;;) {
+		// Re-read PORT and pullups each step: a pin hook may write PORT re-entrantly.
+		uint8_t port = avr->data[p->r_port];
+		uint8_t active = ddr;
+		uint8_t out_vals = port & ddr;
+		if (!avr->options.no_pullups) {
+			uint8_t pull_mask = p->external.pull_mask;
+			uint8_t ext_in = pull_mask & ~ddr;
+			active |= ext_in;
+			out_vals |= p->external.pull_value & ext_in;
+			if (!p->pud.reg || avr_regbit_get(avr, p->pud) == 0) {
+				uint8_t int_pull = port & ~(ddr | pull_mask);
+				active |= int_pull;
+				out_vals |= int_pull;
+			}
 		}
-	}
-	while (active) {
+		active &= ~done;
+		if (!active)
+			break;
 #ifdef __GNUC__
 		int i = __builtin_ctz(active);
-		active &= active - 1;
 #else
 		int i = 0;
 		while (!(active & (1 << i)))
 			i++;
-		active &= ~(1 << i);
 #endif
+		done |= (2 << i) - 1;
 		avr_raise_irq(irqs + i, (out_vals >> i) & 1);
 	}
 	uint8_t pin = (avr->data[p->r_pin] & ~ddr) | (avr->data[p->r_port] & ddr);

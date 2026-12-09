@@ -601,7 +601,7 @@ avr_vcd_add_signal(
 
 	if (vcd->signals_connected)
 		avr_connect_irq(signal_irq, &s->irq);
-	else if (vcd->output || vcd->text)
+	else if (vcd->text)
 		avr_vcd_connect_signals(vcd);
 	return 0;
 }

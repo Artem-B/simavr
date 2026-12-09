@@ -163,6 +163,7 @@ static int avr_watchdog_ioctl(
 	int res = -1;
 
 	if (ctl == AVR_IOCTL_WATCHDOG_RESET) {
+		// avr_reset() zeroes avr->cycle after port resets, so reset_cycle can exceed cycle after WDRF.
 		if (likely(p->timer_armed && avr->cycle >= p->reset_cycle)) {
 			p->reset_cycle = avr->cycle;
 		} else if (avr_regbit_get(avr, p->wde) ||

@@ -4,8 +4,7 @@
 	sim_core_fast.c
 
 	Optional portable pre-decoded direct-threaded AVR core for simavr.
-	Enabled via SIMAVR_CORE=threaded (or SIMAVR_CORE=sljit as interpreter
-	fallback) when CONFIG_SIMAVR_TRACE is disabled.
+	Enabled via SIMAVR_CORE=threaded when CONFIG_SIMAVR_TRACE is disabled.
 
 	Copyright 2008, 2009 Michel Pollet <buserror@gmail.com>
 	Copyright 2026 Artem Belevich <artemb@gmail.com>
@@ -35,15 +34,7 @@
 #include "avr_flash.h"
 #include "avr_watchdog.h"
 
-#if defined(SIMAVR_CORE_THREADED) && !CONFIG_SIMAVR_TRACE && defined(__GNUC__)
-
-/* Slow-path helpers defined in sim_core.c */
-extern void _avr_set_io_slow(avr_t * avr, uint16_t r, uint8_t v);
-extern uint8_t _avr_get_ram_slow(avr_t * avr, uint16_t addr);
-extern void _avr_set_ram_slow(avr_t * avr, uint16_t addr, uint8_t v);
-extern void _avr_invalid_opcode(avr_t * avr);
-extern avr_flashaddr_t _avr_pop_addr(avr_t * avr);
-extern void crash(avr_t * avr);
+#if SIMAVR_USE_THREADED_CORE
 
 static inline uint16_t
 _avr_flash_read16le(avr_t * avr, avr_flashaddr_t addr)
@@ -114,49 +105,50 @@ static inline void
 _avr_flags_add_zns(struct avr_t * avr, uint8_t res, uint8_t rd, uint8_t rr)
 {
 	uint8_t x = rd ^ rr;
-	uint8_t h = ((x ^ res) >> 4) & 1;
-	uint8_t c = (((rd & rr) | (x & ~res)) >> 7) & 1;
-	uint8_t v = ((~x & (rd ^ res)) >> 7) & 1;
 	uint8_t n = res >> 7;
-	avr->sreg[S_C] = c;
+	uint8_t v = ((~x & (rd ^ res)) >> 7) & 1;
+	avr->sreg[S_C] = (((rd & rr) | (x & ~res)) >> 7) & 1;
 	avr->sreg[S_Z] = res == 0;
 	avr->sreg[S_N] = n;
 	avr->sreg[S_V] = v;
 	avr->sreg[S_S] = n ^ v;
-	avr->sreg[S_H] = h;
+	avr->sreg[S_H] = ((x ^ res) >> 4) & 1;
+}
+
+static inline void
+_avr_flags_sub_cnvsh(struct avr_t * avr, uint8_t res, uint8_t rd, uint8_t rr)
+{
+	uint8_t x = rd ^ rr;
+	uint8_t n = res >> 7;
+	uint8_t v = ((x & (rd ^ res)) >> 7) & 1;
+	avr->sreg[S_C] = (((~rd & rr) | (~x & res)) >> 7) & 1;
+	avr->sreg[S_N] = n;
+	avr->sreg[S_V] = v;
+	avr->sreg[S_S] = n ^ v;
+	avr->sreg[S_H] = ((x ^ res) >> 4) & 1;
 }
 
 static inline void
 _avr_flags_sub_zns(struct avr_t * avr, uint8_t res, uint8_t rd, uint8_t rr)
 {
-	uint8_t x = rd ^ rr;
-	uint8_t h = ((x ^ res) >> 4) & 1;
-	uint8_t c = (((~rd & rr) | (~x & res)) >> 7) & 1;
-	uint8_t v = ((x & (rd ^ res)) >> 7) & 1;
-	uint8_t n = res >> 7;
-	avr->sreg[S_C] = c;
 	avr->sreg[S_Z] = res == 0;
-	avr->sreg[S_N] = n;
-	avr->sreg[S_V] = v;
-	avr->sreg[S_S] = n ^ v;
-	avr->sreg[S_H] = h;
+	_avr_flags_sub_cnvsh(avr, res, rd, rr);
 }
 
 static inline void
 _avr_flags_sub_Rzns(struct avr_t * avr, uint8_t res, uint8_t rd, uint8_t rr)
 {
-	uint8_t x = rd ^ rr;
-	uint8_t h = ((x ^ res) >> 4) & 1;
-	uint8_t c = (((~rd & rr) | (~x & res)) >> 7) & 1;
-	uint8_t v = ((x & (rd ^ res)) >> 7) & 1;
-	uint8_t n = res >> 7;
-	avr->sreg[S_C] = c;
 	if (res)
 		avr->sreg[S_Z] = 0;
-	avr->sreg[S_N] = n;
-	avr->sreg[S_V] = v;
-	avr->sreg[S_S] = n ^ v;
-	avr->sreg[S_H] = h;
+	_avr_flags_sub_cnvsh(avr, res, rd, rr);
+}
+
+static inline void
+_avr_flags_sub_pair(struct avr_t * avr, uint8_t res1, uint8_t res2,
+					uint8_t rd2, uint8_t rr2)
+{
+	avr->sreg[S_Z] = (res1 == 0) & (res2 == 0);
+	_avr_flags_sub_cnvsh(avr, res2, rd2, rr2);
 }
 
 static inline void
@@ -200,123 +192,55 @@ avr_core_invalidate_decode_cache(avr_t * avr)
 	}
 }
 
+#define SIMAVR_OP_LIST(X) \
+	X(NOP, nop)               X(CPC, cpc)             X(ADD, add) \
+	X(SBC, sbc)               X(MOVW, movw)           X(MULS, muls) \
+	X(MULSU_FMUL, mulsu_fmul) X(SUB, sub)             X(CPSE, cpse) \
+	X(CP, cp)                 X(ADC, adc)             X(AND, and) \
+	X(TST, tst)               X(EOR, eor)             X(CLR, clr) \
+	X(OR, or)                 X(MOV, mov)             X(CPI, cpi) \
+	X(SBCI, sbci)             X(SUBI, subi)           X(ORI, ori) \
+	X(ANDI, andi)             X(LDD, ldd)             X(STD, std) \
+	X(SREG_BIT, sreg_bit)     X(SEI_CLI, sei_cli)     X(SLEEP, sleep) \
+	X(BREAK, break)           X(WDR, wdr)             X(SPM, spm) \
+	X(IJMP_ICALL, ijmp_icall) X(RET, ret)             X(RETI, reti) \
+	X(LPM, lpm)               X(ELPM, elpm)           X(LDS, lds) \
+	X(STS, sts)               X(LD_PLAIN, ld_plain)   X(LD_POSTINC, ld_postinc) \
+	X(LD_PREDEC, ld_predec)   X(ST_PLAIN, st_plain)   X(ST_POSTINC, st_postinc) \
+	X(ST_PREDEC, st_predec)   X(POP, pop)             X(PUSH, push) \
+	X(COM, com)               X(NEG, neg)             X(SWAP, swap) \
+	X(INC, inc)               X(ASR, asr)             X(LSR, lsr) \
+	X(ROR, ror)               X(DEC, dec)             X(JMP, jmp) \
+	X(CALL, call)             X(ADIW, adiw)           X(SBIW, sbiw) \
+	X(CBI, cbi)               X(SBIC, sbic)           X(SBI, sbi) \
+	X(SBIS, sbis)             X(MUL, mul)             X(IN, in) \
+	X(OUT, out)               X(RJMP, rjmp)           X(RCALL, rcall) \
+	X(LDI, ldi)               X(BRBS, brbs)           X(BRBC, brbc) \
+	X(BLD, bld)               X(BST, bst)             X(SBRC, sbrc) \
+	X(SBRS, sbrs)             X(SBRC_RJMP, sbrc_rjmp) X(SBRS_RJMP, sbrs_rjmp) \
+	X(SBIC_RJMP, sbic_rjmp)   X(SBIS_RJMP, sbis_rjmp) X(CPI_BRNE, cpi_brne) \
+	X(CPI_BREQ, cpi_breq)     X(CPI_BRCS, cpi_brcs)   X(CPI_BRCC, cpi_brcc) \
+	X(SUBI_BRNE, subi_brne)   X(SUBI_BREQ, subi_breq) X(DEC_BRNE, dec_brne) \
+	X(DEC_BREQ, dec_breq)     X(SBIW_BRNE, sbiw_brne) X(SBIW_BREQ, sbiw_breq) \
+	X(ADD_ADC, add_adc)       X(SUBI_SBCI, subi_sbci) X(LDI_EOR, ldi_eor) \
+	X(LSR_ROR, lsr_ror)       X(PUSH_PAIR, push_pair) X(POP_PAIR, pop_pair) \
+	X(TST_BREQ, tst_breq)     X(TST_BRNE, tst_brne)   X(CP_BRNE, cp_brne) \
+	X(CP_BREQ, cp_breq)       X(CP_BRCS, cp_brcs)     X(CP_BRCC, cp_brcc) \
+	X(ANDI_BREQ, andi_breq)   X(ANDI_BRNE, andi_brne) X(LDI_LDI, ldi_ldi) \
+	X(SUB_SBC, sub_sbc)       X(CP_CPC, cp_cpc)       X(INVALID, invalid) \
+	X(OOB, oob)
+
 enum {
-	OP_NOP = 0,
-	OP_CPC,
-	OP_ADD,
-	OP_SBC,
-	OP_MOVW,
-	OP_MULS,
-	OP_MULSU_FMUL,
-	OP_SUB,
-	OP_CPSE,
-	OP_CP,
-	OP_ADC,
-	OP_AND,
-	OP_TST,
-	OP_EOR,
-	OP_CLR,
-	OP_OR,
-	OP_MOV,
-	OP_CPI,
-	OP_SBCI,
-	OP_SUBI,
-	OP_ORI,
-	OP_ANDI,
-	OP_LDD_Z,
-	OP_STD_Z,
-	OP_LDD_Y,
-	OP_STD_Y,
-	OP_SREG_BIT,
-	OP_SEI_CLI,
-	OP_SLEEP,
-	OP_BREAK,
-	OP_WDR,
-	OP_SPM,
-	OP_IJMP_ICALL,
-	OP_RET,
-	OP_RETI,
-	OP_LPM,
-	OP_ELPM,
-	OP_LDS,
-	OP_STS,
-	OP_LD_PLAIN,
-	OP_LD_POSTINC,
-	OP_LD_PREDEC,
-	OP_ST_PLAIN,
-	OP_ST_POSTINC,
-	OP_ST_PREDEC,
-	OP_POP,
-	OP_PUSH,
-	OP_COM,
-	OP_NEG,
-	OP_SWAP,
-	OP_INC,
-	OP_ASR,
-	OP_LSR,
-	OP_ROR,
-	OP_DEC,
-	OP_JMP,
-	OP_CALL,
-	OP_ADIW,
-	OP_SBIW,
-	OP_CBI,
-	OP_SBIC,
-	OP_SBI,
-	OP_SBIS,
-	OP_MUL,
-	OP_IN,
-	OP_OUT,
-	OP_RJMP,
-	OP_RCALL,
-	OP_LDI,
-	OP_OVERFLOW,
-	OP_BRBS,
-	OP_BRBC,
-	OP_BLD,
-	OP_BST,
-	OP_SBRC,
-	OP_SBRS,
-	OP_SBRC_RJMP,
-	OP_SBRS_RJMP,
-	OP_SBIC_RJMP,
-	OP_SBIS_RJMP,
-	OP_CPI_BRNE,
-	OP_CPI_BREQ,
-	OP_CPI_BRCS,
-	OP_CPI_BRCC,
-	OP_SUBI_BRNE,
-	OP_SUBI_BREQ,
-	OP_DEC_BRNE,
-	OP_DEC_BREQ,
-	OP_SBIW_BRNE,
-	OP_SBIW_BREQ,
-	OP_ADD_ADC,
-	OP_SUBI_SBCI,
-	OP_LDI_EOR,
-	OP_LSR_ROR,
-	OP_PUSH_PAIR,
-	OP_POP_PAIR,
-	OP_TST_BREQ,
-	OP_TST_BRNE,
-	OP_CP_BRNE,
-	OP_CP_BREQ,
-	OP_CP_BRCS,
-	OP_CP_BRCC,
-	OP_ANDI_BREQ,
-	OP_ANDI_BRNE,
-	OP_LDI_LDI,
-	OP_SUB_SBC,
-	OP_CP_CPC,
-	OP_INVALID,
-	OP_OOB,
+#define DEF_OP_ENUM(name, lbl) OP_##name,
+	SIMAVR_OP_LIST(DEF_OP_ENUM)
+#undef DEF_OP_ENUM
 };
 
 typedef struct avr_decoded_insn_t {
 	const void * handler;
 	uint8_t      d;
 	uint8_t      r;
-	int16_t      imm;
+	uint16_t     imm;
 	uint32_t     imm32;
 } avr_decoded_insn_t;
 
@@ -328,6 +252,11 @@ _avr_build_decode_cache(avr_t * avr, const void * const * op_table)
 	if (!cache)
 		return NULL;
 
+#define SKIP_WORDS() \
+	((w + 1 < flash_words && _avr_is_instruction_32_bits(avr, new_pc)) ? 3 : 2)
+#define NEXT_WORD() \
+	((w + 1 < flash_words) ? _avr_flash_read16le(avr, new_pc) : 0)
+
 	for (uint32_t w = 0; w < flash_words; w++) {
 		avr_flashaddr_t pc = w << 1;
 		avr_flashaddr_t new_pc = pc + 2;
@@ -337,50 +266,40 @@ _avr_build_decode_cache(avr_t * avr, const void * const * op_table)
 
 		switch (opcode & 0xf000) {
 			case 0x0000:
-				switch (opcode) {
-					case 0x0000:
-						op_id = OP_NOP;
-						break;
-					default:
-						switch (opcode & 0xfc00) {
-							case 0x0400:
-								insn->d = (opcode >> 4) & 0x1f;
-								insn->r = ((opcode >> 5) & 0x10) | (opcode & 0xf);
-								op_id = OP_CPC;
-								break;
-							case 0x0c00:
-								insn->d = (opcode >> 4) & 0x1f;
-								insn->r = ((opcode >> 5) & 0x10) | (opcode & 0xf);
-								op_id = OP_ADD;
-								break;
-							case 0x0800:
-								insn->d = (opcode >> 4) & 0x1f;
-								insn->r = ((opcode >> 5) & 0x10) | (opcode & 0xf);
-								op_id = OP_SBC;
-								break;
-							default:
-								switch (opcode & 0xff00) {
-									case 0x0100:
-										insn->d = ((opcode >> 4) & 0xf) << 1;
-										insn->r = (opcode & 0xf) << 1;
-										op_id = OP_MOVW;
-										break;
-									case 0x0200:
-										insn->d = 16 + ((opcode >> 4) & 0xf);
-										insn->r = 16 + (opcode & 0xf);
-										op_id = OP_MULS;
-										break;
-									case 0x0300:
-										insn->d = 16 + ((opcode >> 4) & 0x7);
-										insn->r = 16 + (opcode & 0x7);
-										insn->imm = opcode & 0x88;
-										op_id = OP_MULSU_FMUL;
-										break;
-									default:
-										op_id = OP_INVALID;
-										break;
-								}
-						}
+				if (opcode == 0x0000) {
+					op_id = OP_NOP;
+				} else {
+					switch (opcode & 0xfc00) {
+						case 0x0400: op_id = OP_CPC; goto r5d5;
+						case 0x0800: op_id = OP_SBC; goto r5d5;
+						case 0x0c00: op_id = OP_ADD; goto r5d5;
+						r5d5:
+							insn->d = (opcode >> 4) & 0x1f;
+							insn->r = ((opcode >> 5) & 0x10) | (opcode & 0xf);
+							break;
+						default:
+							switch (opcode & 0xff00) {
+								case 0x0100:
+									insn->d = ((opcode >> 4) & 0xf) << 1;
+									insn->r = (opcode & 0xf) << 1;
+									op_id = OP_MOVW;
+									break;
+								case 0x0200:
+									insn->d = 16 + ((opcode >> 4) & 0xf);
+									insn->r = 16 + (opcode & 0xf);
+									op_id = OP_MULS;
+									break;
+								case 0x0300:
+									insn->d = 16 + ((opcode >> 4) & 0x7);
+									insn->r = 16 + (opcode & 0x7);
+									insn->imm = opcode & 0x88;
+									op_id = OP_MULSU_FMUL;
+									break;
+								default:
+									op_id = OP_INVALID;
+									break;
+							}
+					}
 				}
 				break;
 
@@ -388,10 +307,7 @@ _avr_build_decode_cache(avr_t * avr, const void * const * op_table)
 				insn->d = (opcode >> 4) & 0x1f;
 				insn->r = ((opcode >> 5) & 0x10) | (opcode & 0xf);
 				switch (opcode & 0xfc00) {
-					case 0x1000:
-						insn->imm = _avr_is_instruction_32_bits(avr, new_pc) ? 3 : 2;
-						op_id = OP_CPSE;
-						break;
+					case 0x1000: insn->imm = SKIP_WORDS(); op_id = OP_CPSE; break;
 					case 0x1400: op_id = OP_CP; break;
 					case 0x1800: op_id = OP_SUB; break;
 					case 0x1c00: op_id = OP_ADC; break;
@@ -410,39 +326,26 @@ _avr_build_decode_cache(avr_t * avr, const void * const * op_table)
 				break;
 
 			case 0x3000:
-				insn->d = 16 + ((opcode >> 4) & 0xf);
-				insn->r = ((opcode & 0x0f00) >> 4) | (opcode & 0xf);
-				op_id = OP_CPI;
-				break;
 			case 0x4000:
-				insn->d = 16 + ((opcode >> 4) & 0xf);
-				insn->r = ((opcode & 0x0f00) >> 4) | (opcode & 0xf);
-				op_id = OP_SBCI;
-				break;
 			case 0x5000:
-				insn->d = 16 + ((opcode >> 4) & 0xf);
-				insn->r = ((opcode & 0x0f00) >> 4) | (opcode & 0xf);
-				op_id = OP_SUBI;
-				break;
 			case 0x6000:
-				insn->d = 16 + ((opcode >> 4) & 0xf);
-				insn->r = ((opcode & 0x0f00) >> 4) | (opcode & 0xf);
-				op_id = OP_ORI;
-				break;
 			case 0x7000:
+			case 0xe000: {
+				static const uint8_t imm_ops[] = {
+					[3] = OP_CPI, [4] = OP_SBCI, [5] = OP_SUBI,
+					[6] = OP_ORI, [7] = OP_ANDI, [14] = OP_LDI,
+				};
 				insn->d = 16 + ((opcode >> 4) & 0xf);
 				insn->r = ((opcode & 0x0f00) >> 4) | (opcode & 0xf);
-				op_id = OP_ANDI;
-				break;
+				op_id = imm_ops[opcode >> 12];
+			}	break;
 
 			case 0xa000:
 			case 0x8000:
 				insn->d = (opcode >> 4) & 0x1f;
 				insn->r = ((opcode & 0x2000) >> 8) | ((opcode & 0x0c00) >> 7) | (opcode & 0x7);
-				if (opcode & 0x0008)
-					op_id = (opcode & 0x0200) ? OP_STD_Y : OP_LDD_Y;
-				else
-					op_id = (opcode & 0x0200) ? OP_STD_Z : OP_LDD_Z;
+				insn->imm = (opcode & 0x0008) ? R_YL : R_ZL;
+				op_id = (opcode & 0x0200) ? OP_STD : OP_LDD;
 				break;
 
 			case 0x9000:
@@ -466,119 +369,75 @@ _avr_build_decode_cache(avr_t * avr, const void * const * op_table)
 						break;
 					case 0x9508: op_id = OP_RET; break;
 					case 0x9518: op_id = OP_RETI; break;
-					case 0x95c8:
-						insn->d = 0;
-						insn->r = 0;
-						op_id = OP_LPM;
-						break;
-					case 0x95d8:
-						insn->d = 0;
-						insn->r = 0;
-						op_id = OP_ELPM;
-						break;
+					case 0x95c8: insn->d = 0; insn->r = 0; op_id = OP_LPM; break;
+					case 0x95d8: insn->d = 0; insn->r = 0; op_id = OP_ELPM; break;
 					default:
+						insn->d = (opcode >> 4) & 0x1f;
 						switch (opcode & 0xfe0f) {
-							case 0x9000:
-								insn->d = (opcode >> 4) & 0x1f;
-								insn->imm32 = _avr_flash_read16le(avr, new_pc);
-								op_id = OP_LDS;
-								break;
-							case 0x9200:
-								insn->d = (opcode >> 4) & 0x1f;
-								insn->imm32 = _avr_flash_read16le(avr, new_pc);
-								op_id = OP_STS;
-								break;
+							case 0x9000: insn->imm32 = NEXT_WORD(); op_id = OP_LDS; break;
+							case 0x9200: insn->imm32 = NEXT_WORD(); op_id = OP_STS; break;
 							case 0x9004:
-							case 0x9005:
-								insn->d = (opcode >> 4) & 0x1f;
-								insn->r = opcode & 1;
-								op_id = OP_LPM;
-								break;
+							case 0x9005: insn->r = opcode & 1; op_id = OP_LPM; break;
 							case 0x9006:
-							case 0x9007:
-								insn->d = (opcode >> 4) & 0x1f;
-								insn->r = opcode & 1;
-								op_id = OP_ELPM;
-								break;
-							case 0x900c: insn->d = (opcode >> 4) & 0x1f; insn->r = R_XL; op_id = OP_LD_PLAIN; break;
-							case 0x900d: insn->d = (opcode >> 4) & 0x1f; insn->r = R_XL; op_id = OP_LD_POSTINC; break;
-							case 0x900e: insn->d = (opcode >> 4) & 0x1f; insn->r = R_XL; op_id = OP_LD_PREDEC; break;
-							case 0x920c: insn->d = (opcode >> 4) & 0x1f; insn->r = R_XL; op_id = OP_ST_PLAIN; break;
-							case 0x920d: insn->d = (opcode >> 4) & 0x1f; insn->r = R_XL; op_id = OP_ST_POSTINC; break;
-							case 0x920e: insn->d = (opcode >> 4) & 0x1f; insn->r = R_XL; op_id = OP_ST_PREDEC; break;
-							case 0x9009: insn->d = (opcode >> 4) & 0x1f; insn->r = R_YL; op_id = OP_LD_POSTINC; break;
-							case 0x900a: insn->d = (opcode >> 4) & 0x1f; insn->r = R_YL; op_id = OP_LD_PREDEC; break;
-							case 0x9209: insn->d = (opcode >> 4) & 0x1f; insn->r = R_YL; op_id = OP_ST_POSTINC; break;
-							case 0x920a: insn->d = (opcode >> 4) & 0x1f; insn->r = R_YL; op_id = OP_ST_PREDEC; break;
-							case 0x9001: insn->d = (opcode >> 4) & 0x1f; insn->r = R_ZL; op_id = OP_LD_POSTINC; break;
-							case 0x9002: insn->d = (opcode >> 4) & 0x1f; insn->r = R_ZL; op_id = OP_LD_PREDEC; break;
-							case 0x9201: insn->d = (opcode >> 4) & 0x1f; insn->r = R_ZL; op_id = OP_ST_POSTINC; break;
-							case 0x9202: insn->d = (opcode >> 4) & 0x1f; insn->r = R_ZL; op_id = OP_ST_PREDEC; break;
-							case 0x900f: insn->d = (opcode >> 4) & 0x1f; op_id = OP_POP; break;
-							case 0x920f: insn->d = (opcode >> 4) & 0x1f; op_id = OP_PUSH; break;
-							case 0x9400: insn->d = (opcode >> 4) & 0x1f; op_id = OP_COM; break;
-							case 0x9401: insn->d = (opcode >> 4) & 0x1f; op_id = OP_NEG; break;
-							case 0x9402: insn->d = (opcode >> 4) & 0x1f; op_id = OP_SWAP; break;
-							case 0x9403: insn->d = (opcode >> 4) & 0x1f; op_id = OP_INC; break;
-							case 0x9405: insn->d = (opcode >> 4) & 0x1f; op_id = OP_ASR; break;
-							case 0x9406: insn->d = (opcode >> 4) & 0x1f; op_id = OP_LSR; break;
-							case 0x9407: insn->d = (opcode >> 4) & 0x1f; op_id = OP_ROR; break;
-							case 0x940a: insn->d = (opcode >> 4) & 0x1f; op_id = OP_DEC; break;
-							case 0x940c:
-							case 0x940d: {
-								avr_flashaddr_t a = ((opcode & 0x01f0) >> 3) | (opcode & 1);
-								uint16_t x = _avr_flash_read16le(avr, new_pc);
-								uint32_t target = (a << 16) | x;
-								insn->imm32 = target < flash_words ? target : flash_words;
-								op_id = OP_JMP;
+							case 0x9007: insn->r = opcode & 1; op_id = OP_ELPM; break;
+							case 0x9001: case 0x9002: case 0x9009: case 0x900a:
+							case 0x900c: case 0x900d: case 0x900e:
+							case 0x9201: case 0x9202: case 0x9209: case 0x920a:
+							case 0x920c: case 0x920d: case 0x920e: {
+								static const uint8_t ptr_reg[4] = { R_ZL, 0, R_YL, R_XL };
+								static const uint8_t ld_ops[3] = {
+									OP_LD_PLAIN, OP_LD_POSTINC, OP_LD_PREDEC
+								};
+								static const uint8_t st_ops[3] = {
+									OP_ST_PLAIN, OP_ST_POSTINC, OP_ST_PREDEC
+								};
+								insn->r = ptr_reg[(opcode >> 2) & 3];
+								op_id = ((opcode & 0x0200) ? st_ops : ld_ops)[opcode & 3];
 							}	break;
+							case 0x900f: op_id = OP_POP; break;
+							case 0x920f: op_id = OP_PUSH; break;
+							case 0x9400: op_id = OP_COM; break;
+							case 0x9401: op_id = OP_NEG; break;
+							case 0x9402: op_id = OP_SWAP; break;
+							case 0x9403: op_id = OP_INC; break;
+							case 0x9405: op_id = OP_ASR; break;
+							case 0x9406: op_id = OP_LSR; break;
+							case 0x9407: op_id = OP_ROR; break;
+							case 0x940a: op_id = OP_DEC; break;
+							case 0x940c:
+							case 0x940d:
 							case 0x940e:
 							case 0x940f: {
 								avr_flashaddr_t a = ((opcode & 0x01f0) >> 3) | (opcode & 1);
-								uint16_t x = _avr_flash_read16le(avr, new_pc);
-								uint32_t target = (a << 16) | x;
+								uint32_t target = (a << 16) | NEXT_WORD();
+								/* Clamp OOB targets to OP_OOB sentinel (flashend + 1) */
 								insn->imm32 = target < flash_words ? target : flash_words;
-								op_id = OP_CALL;
+								op_id = (opcode & 2) ? OP_CALL : OP_JMP;
 							}	break;
 							default:
 								switch (opcode & 0xff00) {
 									case 0x9600:
-										insn->d = 24 + ((opcode >> 3) & 0x6);
-										insn->r = ((opcode & 0x00c0) >> 2) | (opcode & 0xf);
-										op_id = OP_ADIW;
-										break;
 									case 0x9700:
 										insn->d = 24 + ((opcode >> 3) & 0x6);
 										insn->r = ((opcode & 0x00c0) >> 2) | (opcode & 0xf);
-										op_id = OP_SBIW;
+										op_id = (opcode & 0x0100) ? OP_SBIW : OP_ADIW;
 										break;
 									case 0x9800:
-										insn->r = ((opcode >> 3) & 0x1f) + 32;
-										insn->d = 1 << (opcode & 0x7);
-										insn->imm = opcode & 0x7;
-										op_id = OP_CBI;
-										break;
-									case 0x9900:
-										insn->r = ((opcode >> 3) & 0x1f) + 32;
-										insn->d = 1 << (opcode & 0x7);
-										insn->imm = _avr_is_instruction_32_bits(avr, new_pc) ? 3 : 2;
-										op_id = OP_SBIC;
-										break;
 									case 0x9a00:
 										insn->r = ((opcode >> 3) & 0x1f) + 32;
 										insn->d = 1 << (opcode & 0x7);
 										insn->imm = opcode & 0x7;
-										op_id = OP_SBI;
+										op_id = (opcode & 0x0200) ? OP_SBI : OP_CBI;
 										break;
+									case 0x9900:
 									case 0x9b00:
 										insn->r = ((opcode >> 3) & 0x1f) + 32;
 										insn->d = 1 << (opcode & 0x7);
-										insn->imm = _avr_is_instruction_32_bits(avr, new_pc) ? 3 : 2;
-										op_id = OP_SBIS;
+										insn->imm = SKIP_WORDS();
+										op_id = (opcode & 0x0200) ? OP_SBIS : OP_SBIC;
 										break;
 									default:
 										if ((opcode & 0xfc00) == 0x9c00) {
-											insn->d = (opcode >> 4) & 0x1f;
 											insn->r = ((opcode >> 5) & 0x10) | (opcode & 0xf);
 											op_id = OP_MUL;
 										} else {
@@ -596,49 +455,32 @@ _avr_build_decode_cache(avr_t * avr, const void * const * op_table)
 				op_id = (opcode & 0x0800) ? OP_OUT : OP_IN;
 				break;
 
-			case 0xc000: {
-				int16_t o = ((int16_t)((opcode << 4) & 0xffff)) >> 3;
-				avr_flashaddr_t target_pc = _avr_flash_wrap(avr, new_pc + o);
-				insn->imm32 = (target_pc >> 1) < flash_words ? (target_pc >> 1) : flash_words;
-				op_id = OP_RJMP;
-			}	break;
-
+			case 0xc000:
 			case 0xd000: {
-				int16_t o = ((int16_t)((opcode << 4) & 0xffff)) >> 3;
-				avr_flashaddr_t target_pc = _avr_flash_wrap(avr, new_pc + o);
+				int32_t o = ((((int32_t)(opcode & 0x0fff)) ^ 0x800) - 0x800) * 2;
+				avr_flashaddr_t target_pc = _avr_flash_wrap(avr, new_pc + (uint32_t)o);
 				insn->imm32 = (target_pc >> 1) < flash_words ? (target_pc >> 1) : flash_words;
-				op_id = OP_RCALL;
+				op_id = (opcode & 0x1000) ? OP_RCALL : OP_RJMP;
 			}	break;
-
-			case 0xe000:
-				insn->d = 16 + ((opcode >> 4) & 0xf);
-				insn->r = ((opcode & 0x0f00) >> 4) | (opcode & 0xf);
-				op_id = OP_LDI;
-				break;
 
 			case 0xf000:
 				switch (opcode & 0xfe00) {
-					case 0xf100:
-						op_id = (opcode == AVR_OVERFLOW_OPCODE) ? OP_OVERFLOW : OP_NOP;
-						break;
 					case 0xf000:
 					case 0xf200:
 					case 0xf400:
 					case 0xf600: {
-						int16_t o = ((int16_t)(opcode << 6)) >> 9;
-						uint32_t target_pc = new_pc + o * 2;
+						int32_t o = (((int32_t)((opcode >> 3) & 0x7f)) ^ 0x40) - 0x40;
+						uint32_t target_pc = new_pc + (uint32_t)(o * 2);
 						insn->d = opcode & 7;
 						insn->imm32 = (target_pc < avr->flashend) ? (target_pc >> 1) : flash_words;
 						op_id = ((opcode & 0x0400) == 0) ? OP_BRBS : OP_BRBC;
 					}	break;
 					case 0xf800:
-					case 0xf900:
 						insn->d = (opcode >> 4) & 0x1f;
 						insn->r = 1 << (opcode & 7);
 						op_id = OP_BLD;
 						break;
 					case 0xfa00:
-					case 0xfb00:
 						insn->d = (opcode >> 4) & 0x1f;
 						insn->r = opcode & 7;
 						op_id = OP_BST;
@@ -647,7 +489,7 @@ _avr_build_decode_cache(avr_t * avr, const void * const * op_table)
 					case 0xfe00:
 						insn->d = (opcode >> 4) & 0x1f;
 						insn->r = 1 << (opcode & 7);
-						insn->imm = _avr_is_instruction_32_bits(avr, new_pc) ? 3 : 2;
+						insn->imm = SKIP_WORDS();
 						op_id = (opcode & 0x0200) ? OP_SBRS : OP_SBRC;
 						break;
 					default:
@@ -659,6 +501,9 @@ _avr_build_decode_cache(avr_t * avr, const void * const * op_table)
 		insn->handler = op_table[op_id];
 	}
 
+#undef SKIP_WORDS
+#undef NEXT_WORD
+
 	for (uint32_t i = 0; i < 4; i++)
 		cache[flash_words + i].handler = op_table[OP_OOB];
 
@@ -667,120 +512,74 @@ _avr_build_decode_cache(avr_t * avr, const void * const * op_table)
 	 * macro-ops in cache[w] while leaving cache[w + 1] untouched so any
 	 * branch/jump/skip targeting w + 1 still executes standalone.
 	 */
+	enum { FUSE_BR, FUSE_PACK2, FUSE_R_FROM_D, FUSE_LDI_EOR };
+	static const struct {
+		uint8_t op_a, op_b, fused_op, kind;
+		int8_t  flag;
+	} fuse_rules[] = {
+		{ OP_SBRC, OP_RJMP, OP_SBRC_RJMP, FUSE_BR,       -1 },
+		{ OP_SBRS, OP_RJMP, OP_SBRS_RJMP, FUSE_BR,       -1 },
+		{ OP_SBIC, OP_RJMP, OP_SBIC_RJMP, FUSE_BR,       -1 },
+		{ OP_SBIS, OP_RJMP, OP_SBIS_RJMP, FUSE_BR,       -1 },
+		{ OP_CPI,  OP_BRBC, OP_CPI_BRNE,  FUSE_BR,       S_Z },
+		{ OP_CPI,  OP_BRBS, OP_CPI_BREQ,  FUSE_BR,       S_Z },
+		{ OP_CPI,  OP_BRBS, OP_CPI_BRCS,  FUSE_BR,       S_C },
+		{ OP_CPI,  OP_BRBC, OP_CPI_BRCC,  FUSE_BR,       S_C },
+		{ OP_SUBI, OP_BRBC, OP_SUBI_BRNE, FUSE_BR,       S_Z },
+		{ OP_SUBI, OP_BRBS, OP_SUBI_BREQ, FUSE_BR,       S_Z },
+		{ OP_DEC,  OP_BRBC, OP_DEC_BRNE,  FUSE_BR,       S_Z },
+		{ OP_DEC,  OP_BRBS, OP_DEC_BREQ,  FUSE_BR,       S_Z },
+		{ OP_SBIW, OP_BRBC, OP_SBIW_BRNE, FUSE_BR,       S_Z },
+		{ OP_SBIW, OP_BRBS, OP_SBIW_BREQ, FUSE_BR,       S_Z },
+		{ OP_TST,  OP_BRBS, OP_TST_BREQ,  FUSE_BR,       S_Z },
+		{ OP_TST,  OP_BRBC, OP_TST_BRNE,  FUSE_BR,       S_Z },
+		{ OP_CP,   OP_BRBC, OP_CP_BRNE,   FUSE_BR,       S_Z },
+		{ OP_CP,   OP_BRBS, OP_CP_BREQ,   FUSE_BR,       S_Z },
+		{ OP_CP,   OP_BRBS, OP_CP_BRCS,   FUSE_BR,       S_C },
+		{ OP_CP,   OP_BRBC, OP_CP_BRCC,   FUSE_BR,       S_C },
+		{ OP_ANDI, OP_BRBS, OP_ANDI_BREQ, FUSE_BR,       S_Z },
+		{ OP_ANDI, OP_BRBC, OP_ANDI_BRNE, FUSE_BR,       S_Z },
+		{ OP_SUBI, OP_SBCI, OP_SUBI_SBCI, FUSE_PACK2,    -1 },
+		{ OP_ADD,  OP_ADC,  OP_ADD_ADC,   FUSE_PACK2,    -1 },
+		{ OP_SUB,  OP_SBC,  OP_SUB_SBC,   FUSE_PACK2,    -1 },
+		{ OP_CP,   OP_CPC,  OP_CP_CPC,    FUSE_PACK2,    -1 },
+		{ OP_LDI,  OP_LDI,  OP_LDI_LDI,   FUSE_PACK2,    -1 },
+		{ OP_LDI,  OP_EOR,  OP_LDI_EOR,   FUSE_LDI_EOR,  -1 },
+		{ OP_LSR,  OP_ROR,  OP_LSR_ROR,   FUSE_R_FROM_D, -1 },
+		{ OP_PUSH, OP_PUSH, OP_PUSH_PAIR, FUSE_R_FROM_D, -1 },
+		{ OP_POP,  OP_POP,  OP_POP_PAIR,  FUSE_R_FROM_D, -1 },
+	};
+
 	for (uint32_t w = 0; w + 1 < flash_words; w++) {
 		avr_decoded_insn_t * a = &cache[w];
 		const avr_decoded_insn_t * b = &cache[w + 1];
 		const void * ha = a->handler;
 		const void * hb = b->handler;
 
-		if (ha == op_table[OP_SBRC] && hb == op_table[OP_RJMP]) {
-			a->imm32 = b->imm32;
-			a->handler = op_table[OP_SBRC_RJMP];
-		} else if (ha == op_table[OP_SBRS] && hb == op_table[OP_RJMP]) {
-			a->imm32 = b->imm32;
-			a->handler = op_table[OP_SBRS_RJMP];
-		} else if (ha == op_table[OP_SBIC] && hb == op_table[OP_RJMP]) {
-			a->imm32 = b->imm32;
-			a->handler = op_table[OP_SBIC_RJMP];
-		} else if (ha == op_table[OP_SBIS] && hb == op_table[OP_RJMP]) {
-			a->imm32 = b->imm32;
-			a->handler = op_table[OP_SBIS_RJMP];
-		} else if (ha == op_table[OP_CPI]) {
-			if (hb == op_table[OP_BRBC] && b->d == S_Z) {
-				a->imm32 = b->imm32;
-				a->handler = op_table[OP_CPI_BRNE];
-			} else if (hb == op_table[OP_BRBS] && b->d == S_Z) {
-				a->imm32 = b->imm32;
-				a->handler = op_table[OP_CPI_BREQ];
-			} else if (hb == op_table[OP_BRBS] && b->d == S_C) {
-				a->imm32 = b->imm32;
-				a->handler = op_table[OP_CPI_BRCS];
-			} else if (hb == op_table[OP_BRBC] && b->d == S_C) {
-				a->imm32 = b->imm32;
-				a->handler = op_table[OP_CPI_BRCC];
+		for (size_t i = 0; i < ARRAY_SIZE(fuse_rules); i++) {
+			if (ha != op_table[fuse_rules[i].op_a] ||
+				hb != op_table[fuse_rules[i].op_b])
+				continue;
+			if (fuse_rules[i].flag >= 0 && b->d != (uint8_t)fuse_rules[i].flag)
+				continue;
+			switch (fuse_rules[i].kind) {
+				case FUSE_BR:
+					a->imm32 = b->imm32;
+					break;
+				case FUSE_PACK2:
+					a->imm = (uint16_t)(b->d | ((uint16_t)b->r << 8));
+					break;
+				case FUSE_R_FROM_D:
+					a->r = b->d;
+					break;
+				case FUSE_LDI_EOR:
+					if (b->r != a->d || b->d == a->d)
+						continue;
+					a->imm = b->d;
+					break;
 			}
-		} else if (ha == op_table[OP_SUBI]) {
-			if (hb == op_table[OP_BRBC] && b->d == S_Z) {
-				a->imm32 = b->imm32;
-				a->handler = op_table[OP_SUBI_BRNE];
-			} else if (hb == op_table[OP_BRBS] && b->d == S_Z) {
-				a->imm32 = b->imm32;
-				a->handler = op_table[OP_SUBI_BREQ];
-			} else if (hb == op_table[OP_SBCI]) {
-				a->imm = (int16_t)(b->d | ((uint16_t)b->r << 8));
-				a->handler = op_table[OP_SUBI_SBCI];
-			}
-		} else if (ha == op_table[OP_DEC]) {
-			if (hb == op_table[OP_BRBC] && b->d == S_Z) {
-				a->imm32 = b->imm32;
-				a->handler = op_table[OP_DEC_BRNE];
-			} else if (hb == op_table[OP_BRBS] && b->d == S_Z) {
-				a->imm32 = b->imm32;
-				a->handler = op_table[OP_DEC_BREQ];
-			}
-		} else if (ha == op_table[OP_SBIW]) {
-			if (hb == op_table[OP_BRBC] && b->d == S_Z) {
-				a->imm32 = b->imm32;
-				a->handler = op_table[OP_SBIW_BRNE];
-			} else if (hb == op_table[OP_BRBS] && b->d == S_Z) {
-				a->imm32 = b->imm32;
-				a->handler = op_table[OP_SBIW_BREQ];
-			}
-		} else if (ha == op_table[OP_ADD] && hb == op_table[OP_ADC]) {
-			a->imm = (int16_t)(b->d | ((uint16_t)b->r << 8));
-			a->handler = op_table[OP_ADD_ADC];
-		} else if (ha == op_table[OP_LDI] && hb == op_table[OP_EOR] &&
-				   b->r == a->d && b->d != a->d) {
-			a->imm = (int16_t)b->d;
-			a->handler = op_table[OP_LDI_EOR];
-		} else if (ha == op_table[OP_LSR] && hb == op_table[OP_ROR]) {
-			a->r = b->d;
-			a->handler = op_table[OP_LSR_ROR];
-		} else if (ha == op_table[OP_PUSH] && hb == op_table[OP_PUSH]) {
-			a->r = b->d;
-			a->handler = op_table[OP_PUSH_PAIR];
-		} else if (ha == op_table[OP_POP] && hb == op_table[OP_POP]) {
-			a->r = b->d;
-			a->handler = op_table[OP_POP_PAIR];
-		} else if (ha == op_table[OP_TST]) {
-			if (hb == op_table[OP_BRBS] && b->d == S_Z) {
-				a->imm32 = b->imm32;
-				a->handler = op_table[OP_TST_BREQ];
-			} else if (hb == op_table[OP_BRBC] && b->d == S_Z) {
-				a->imm32 = b->imm32;
-				a->handler = op_table[OP_TST_BRNE];
-			}
-		} else if (ha == op_table[OP_CP]) {
-			if (hb == op_table[OP_BRBC] && b->d == S_Z) {
-				a->imm32 = b->imm32;
-				a->handler = op_table[OP_CP_BRNE];
-			} else if (hb == op_table[OP_BRBS] && b->d == S_Z) {
-				a->imm32 = b->imm32;
-				a->handler = op_table[OP_CP_BREQ];
-			} else if (hb == op_table[OP_BRBS] && b->d == S_C) {
-				a->imm32 = b->imm32;
-				a->handler = op_table[OP_CP_BRCS];
-			} else if (hb == op_table[OP_BRBC] && b->d == S_C) {
-				a->imm32 = b->imm32;
-				a->handler = op_table[OP_CP_BRCC];
-			} else if (hb == op_table[OP_CPC]) {
-				a->imm = (int16_t)(b->d | ((uint16_t)b->r << 8));
-				a->handler = op_table[OP_CP_CPC];
-			}
-		} else if (ha == op_table[OP_ANDI]) {
-			if (hb == op_table[OP_BRBS] && b->d == S_Z) {
-				a->imm32 = b->imm32;
-				a->handler = op_table[OP_ANDI_BREQ];
-			} else if (hb == op_table[OP_BRBC] && b->d == S_Z) {
-				a->imm32 = b->imm32;
-				a->handler = op_table[OP_ANDI_BRNE];
-			}
-		} else if (ha == op_table[OP_LDI] && hb == op_table[OP_LDI]) {
-			a->imm = (int16_t)(b->d | ((uint16_t)b->r << 8));
-			a->handler = op_table[OP_LDI_LDI];
-		} else if (ha == op_table[OP_SUB] && hb == op_table[OP_SBC]) {
-			a->imm = (int16_t)(b->d | ((uint16_t)b->r << 8));
-			a->handler = op_table[OP_SUB_SBC];
+			a->handler = op_table[fuse_rules[i].fused_op];
+			break;
 		}
 	}
 
@@ -792,115 +591,9 @@ avr_flashaddr_t
 avr_run_one(avr_t * avr)
 {
 	static const void * const op_table[] = {
-		[OP_NOP]        = &&op_nop,
-		[OP_CPC]        = &&op_cpc,
-		[OP_ADD]        = &&op_add,
-		[OP_SBC]        = &&op_sbc,
-		[OP_MOVW]       = &&op_movw,
-		[OP_MULS]       = &&op_muls,
-		[OP_MULSU_FMUL] = &&op_mulsu_fmul,
-		[OP_SUB]        = &&op_sub,
-		[OP_CPSE]       = &&op_cpse,
-		[OP_CP]         = &&op_cp,
-		[OP_ADC]        = &&op_adc,
-		[OP_AND]        = &&op_and,
-		[OP_TST]        = &&op_tst,
-		[OP_EOR]        = &&op_eor,
-		[OP_CLR]        = &&op_clr,
-		[OP_OR]         = &&op_or,
-		[OP_MOV]        = &&op_mov,
-		[OP_CPI]        = &&op_cpi,
-		[OP_SBCI]       = &&op_sbci,
-		[OP_SUBI]       = &&op_subi,
-		[OP_ORI]        = &&op_ori,
-		[OP_ANDI]       = &&op_andi,
-		[OP_LDD_Z]      = &&op_ldd_z,
-		[OP_STD_Z]      = &&op_std_z,
-		[OP_LDD_Y]      = &&op_ldd_y,
-		[OP_STD_Y]      = &&op_std_y,
-		[OP_SREG_BIT]   = &&op_sreg_bit,
-		[OP_SEI_CLI]    = &&op_sei_cli,
-		[OP_SLEEP]      = &&op_sleep,
-		[OP_BREAK]      = &&op_break,
-		[OP_WDR]        = &&op_wdr,
-		[OP_SPM]        = &&op_spm,
-		[OP_IJMP_ICALL] = &&op_ijmp_icall,
-		[OP_RET]        = &&op_ret,
-		[OP_RETI]       = &&op_reti,
-		[OP_LPM]        = &&op_lpm,
-		[OP_ELPM]       = &&op_elpm,
-		[OP_LDS]        = &&op_lds,
-		[OP_STS]        = &&op_sts,
-		[OP_LD_PLAIN]   = &&op_ld_plain,
-		[OP_LD_POSTINC] = &&op_ld_postinc,
-		[OP_LD_PREDEC]  = &&op_ld_predec,
-		[OP_ST_PLAIN]   = &&op_st_plain,
-		[OP_ST_POSTINC] = &&op_st_postinc,
-		[OP_ST_PREDEC]  = &&op_st_predec,
-		[OP_POP]        = &&op_pop,
-		[OP_PUSH]       = &&op_push,
-		[OP_COM]        = &&op_com,
-		[OP_NEG]        = &&op_neg,
-		[OP_SWAP]       = &&op_swap,
-		[OP_INC]        = &&op_inc,
-		[OP_ASR]        = &&op_asr,
-		[OP_LSR]        = &&op_lsr,
-		[OP_ROR]        = &&op_ror,
-		[OP_DEC]        = &&op_dec,
-		[OP_JMP]        = &&op_jmp,
-		[OP_CALL]       = &&op_call,
-		[OP_ADIW]       = &&op_adiw,
-		[OP_SBIW]       = &&op_sbiw,
-		[OP_CBI]        = &&op_cbi,
-		[OP_SBIC]       = &&op_sbic,
-		[OP_SBI]        = &&op_sbi,
-		[OP_SBIS]       = &&op_sbis,
-		[OP_MUL]        = &&op_mul,
-		[OP_IN]         = &&op_in,
-		[OP_OUT]        = &&op_out,
-		[OP_RJMP]       = &&op_rjmp,
-		[OP_RCALL]      = &&op_rcall,
-		[OP_LDI]        = &&op_ldi,
-		[OP_OVERFLOW]   = &&op_overflow,
-		[OP_BRBS]       = &&op_brbs,
-		[OP_BRBC]       = &&op_brbc,
-		[OP_BLD]        = &&op_bld,
-		[OP_BST]        = &&op_bst,
-		[OP_SBRC]       = &&op_sbrc,
-		[OP_SBRS]       = &&op_sbrs,
-		[OP_SBRC_RJMP]  = &&op_sbrc_rjmp,
-		[OP_SBRS_RJMP]  = &&op_sbrs_rjmp,
-		[OP_SBIC_RJMP]  = &&op_sbic_rjmp,
-		[OP_SBIS_RJMP]  = &&op_sbis_rjmp,
-		[OP_CPI_BRNE]   = &&op_cpi_brne,
-		[OP_CPI_BREQ]   = &&op_cpi_breq,
-		[OP_CPI_BRCS]   = &&op_cpi_brcs,
-		[OP_CPI_BRCC]   = &&op_cpi_brcc,
-		[OP_SUBI_BRNE]  = &&op_subi_brne,
-		[OP_SUBI_BREQ]  = &&op_subi_breq,
-		[OP_DEC_BRNE]   = &&op_dec_brne,
-		[OP_DEC_BREQ]   = &&op_dec_breq,
-		[OP_SBIW_BRNE]  = &&op_sbiw_brne,
-		[OP_SBIW_BREQ]  = &&op_sbiw_breq,
-		[OP_ADD_ADC]    = &&op_add_adc,
-		[OP_SUBI_SBCI]  = &&op_subi_sbci,
-		[OP_LDI_EOR]    = &&op_ldi_eor,
-		[OP_LSR_ROR]    = &&op_lsr_ror,
-		[OP_PUSH_PAIR]  = &&op_push_pair,
-		[OP_POP_PAIR]   = &&op_pop_pair,
-		[OP_TST_BREQ]   = &&op_tst_breq,
-		[OP_TST_BRNE]   = &&op_tst_brne,
-		[OP_CP_BRNE]    = &&op_cp_brne,
-		[OP_CP_BREQ]    = &&op_cp_breq,
-		[OP_CP_BRCS]    = &&op_cp_brcs,
-		[OP_CP_BRCC]    = &&op_cp_brcc,
-		[OP_ANDI_BREQ]  = &&op_andi_breq,
-		[OP_ANDI_BRNE]  = &&op_andi_brne,
-		[OP_LDI_LDI]    = &&op_ldi_ldi,
-		[OP_SUB_SBC]    = &&op_sub_sbc,
-		[OP_CP_CPC]     = &&op_cp_cpc,
-		[OP_INVALID]    = &&op_invalid,
-		[OP_OOB]        = &&op_oob,
+#define DEF_OP_TABLE(name, lbl) [OP_##name] = &&op_##lbl,
+		SIMAVR_OP_LIST(DEF_OP_TABLE)
+#undef DEF_OP_TABLE
 	};
 
 	if (unlikely(avr->pc >= avr->flashend)) {
@@ -912,11 +605,16 @@ avr_run_one(avr_t * avr)
 	if (unlikely(!base)) {
 		base = _avr_build_decode_cache(avr, op_table);
 		if (unlikely(!base)) {
+			AVR_LOG(avr, LOG_ERROR, "CORE: failed to allocate decode cache\n");
 			crash(avr);
 			return 0;
 		}
 	}
 
+	/*
+	 * Per-call cached predicates: GDB, SRAM tracepoints, and SP IO hooks are
+	 * configured outside avr_run_one() (crash() sets cpu_Stopped/cpu_Crashed).
+	 */
 	uint8_t * const data = avr->data;
 	uint8_t * const sreg = avr->sreg;
 	const uint16_t ioend = avr->ioend;
@@ -929,30 +627,37 @@ avr_run_one(avr_t * avr)
 		!avr->io[sp_io].w.c && !avr->io[sp_io].irq &&
 		!avr->io[sp_io + 1].w.c && !avr->io[sp_io + 1].irq;
 
+	/*
+	 * When interrupt_state != 0, execute a single instruction before returning
+	 * to avr_service_interrupts() so pure dispatches need not test it per-op.
+	 */
 	avr_cycle_count_t raw_rem = avr->interrupt_state ? 1 : avr->run_cycle_count;
 	if (unlikely(raw_rem > (1ULL << 60)))
 		raw_rem = (1ULL << 60);
 	int64_t rem = (int64_t)raw_rem;
 	avr_cycle_count_t end_cycle = avr->cycle + raw_rem;
 	const avr_decoded_insn_t * ip = base + (avr->pc >> 1);
+	uint32_t cur_w = 0;
 
-#define DISPATCH_PURE(cyc, next_ip) do { \
-	rem -= (cyc); \
-	if (unlikely(rem <= 0)) { \
-		avr->pc = (uint32_t)(ip - base) << 1; \
-		avr->cycle = (avr_cycle_count_t)((int64_t)end_cycle - rem); \
-		return (uint32_t)((next_ip) - base) << 1; \
-	} \
-	ip = (next_ip); \
-	__asm__ volatile("" : "+r"(ip) : "i"(__LINE__)); \
-	goto *ip->handler; \
-} while (0)
+#define FAST_RAM_READ_OK(addr) \
+	((addr) > ioend && (addr) <= ramend && !has_gdb)
+
+#define FAST_RAM_WRITE_OK(addr) \
+	((addr) > ioend && (addr) <= ramend && !has_gdb && !has_sram_tp && \
+	 ((addr) >= MAX_IOs + 32 || !avr->io[AVR_DATA_TO_IO(addr)].irq))
+
+#define FAST_SP_PUSH2_OK(sp) \
+	((sp) > ioend + 1 && (sp) <= ramend && \
+	 ((sp) > MAX_IOs + 32 || \
+	  ((sp) < MAX_IOs + 32 && \
+	   !avr->io[AVR_DATA_TO_IO(sp)].irq && \
+	   !avr->io[AVR_DATA_TO_IO((sp) - 1)].irq)))
 
 #define DISPATCH_FUSED(cyc, next_ip, last_ip) do { \
 	rem -= (cyc); \
 	if (unlikely(rem <= 0)) { \
 		avr->pc = (uint32_t)((last_ip) - base) << 1; \
-		avr->cycle = (avr_cycle_count_t)((int64_t)end_cycle - rem); \
+		avr->cycle = end_cycle - (avr_cycle_count_t)rem; \
 		return (uint32_t)((next_ip) - base) << 1; \
 	} \
 	ip = (next_ip); \
@@ -960,14 +665,39 @@ avr_run_one(avr_t * avr)
 	goto *ip->handler; \
 } while (0)
 
+#define DISPATCH_PURE(cyc, next_ip) DISPATCH_FUSED(cyc, next_ip, ip)
+
+#define DISPATCH_FUSED_BR(first_cyc, cond) do { \
+	if (unlikely(rem <= (first_cyc))) \
+		DISPATCH_PURE((first_cyc), ip + 1); \
+	if (cond) \
+		DISPATCH_FUSED((first_cyc) + 2, base + ip->imm32, ip + 1); \
+	DISPATCH_FUSED((first_cyc) + 1, ip + 2, ip + 1); \
+} while (0)
+
+#define DISPATCH_SKIP_RJMP_NOT_TAKEN() do { \
+	if (unlikely(rem <= 1)) \
+		DISPATCH_PURE(1, ip + 1); \
+	if (ip->imm32 == (uint32_t)(ip - base)) { \
+		int64_t iters = (rem - 1) / 3; \
+		rem -= iters * 3; \
+		if (rem == 1) \
+			DISPATCH_PURE(1, ip + 1); \
+		DISPATCH_FUSED(3, ip, ip + 1); \
+	} \
+	DISPATCH_FUSED(3, base + ip->imm32, ip + 1); \
+} while (0)
+
 #define SYNC_BEFORE_CALL() do { \
-	avr->pc = (uint32_t)(ip - base) << 1; \
-	avr->cycle = (avr_cycle_count_t)((int64_t)end_cycle - rem); \
+	cur_w = (uint32_t)(ip - base); \
+	avr->pc = cur_w << 1; \
+	avr->cycle = end_cycle - (avr_cycle_count_t)rem; \
 	avr->run_cycle_count = (avr_cycle_count_t)rem; \
 } while (0)
 
-#define DISPATCH_AFTER_CALL(cyc, next_ip) do { \
+#define DISPATCH_AFTER_CALL(cyc, next_pc) do { \
 	int64_t _c = (cyc); \
+	avr_flashaddr_t _npc = (next_pc); \
 	avr_cycle_count_t _new_cyc = avr->cycle + (avr_cycle_count_t)_c; \
 	avr->cycle = _new_cyc; \
 	avr_cycle_count_t _raw = avr->run_cycle_count; \
@@ -977,13 +707,14 @@ avr_run_one(avr_t * avr)
 	if (unlikely(avr->state != cpu_Running || \
 				 _new_rem <= _c || \
 				 avr->interrupt_state != 0 || \
-				 !avr->decode_cache)) { \
-		return (uint32_t)((next_ip) - base) << 1; \
+				 avr->decode_cache != base)) { \
+		return _npc; \
 	} \
 	rem = _new_rem - _c; \
 	avr->run_cycle_count = (avr_cycle_count_t)rem; \
 	end_cycle = _new_cyc + (avr_cycle_count_t)rem; \
-	ip = (next_ip); \
+	uint32_t _nw = _npc >> 1; \
+	ip = base + (_nw < flash_words ? _nw : flash_words); \
 	goto *ip->handler; \
 } while (0)
 
@@ -1023,40 +754,40 @@ op_movw: {
 }
 
 op_muls: {
-	int16_t res = ((int8_t)data[ip->r]) * ((int8_t)data[ip->d]);
+	uint16_t res = (uint16_t)(int16_t)(((int8_t)data[ip->r]) * ((int8_t)data[ip->d]));
 	data[0] = (uint8_t)res;
-	data[1] = (uint8_t)((uint16_t)res >> 8);
+	data[1] = (uint8_t)(res >> 8);
 	sreg[S_C] = (res >> 15) & 1;
 	sreg[S_Z] = res == 0;
 	DISPATCH_PURE(2, ip + 1);
 }
 
 op_mulsu_fmul: {
-	int16_t res = 0;
+	uint16_t res = 0;
 	uint8_t c = 0;
 	switch (ip->imm) {
 		case 0x00:
-			res = ((uint8_t)data[ip->r]) * ((int8_t)data[ip->d]);
+			res = (uint16_t)(int16_t)(((uint8_t)data[ip->r]) * ((int8_t)data[ip->d]));
 			c = (res >> 15) & 1;
 			break;
 		case 0x08:
-			res = ((uint8_t)data[ip->r]) * ((uint8_t)data[ip->d]);
+			res = (uint16_t)(((uint8_t)data[ip->r]) * ((uint8_t)data[ip->d]));
 			c = (res >> 15) & 1;
-			res <<= 1;
+			res = (uint16_t)(res << 1);
 			break;
 		case 0x80:
-			res = ((int8_t)data[ip->r]) * ((int8_t)data[ip->d]);
+			res = (uint16_t)(int16_t)(((int8_t)data[ip->r]) * ((int8_t)data[ip->d]));
 			c = (res >> 15) & 1;
-			res <<= 1;
+			res = (uint16_t)(res << 1);
 			break;
 		case 0x88:
-			res = ((uint8_t)data[ip->r]) * ((int8_t)data[ip->d]);
+			res = (uint16_t)(int16_t)(((uint8_t)data[ip->r]) * ((int8_t)data[ip->d]));
 			c = (res >> 15) & 1;
-			res <<= 1;
+			res = (uint16_t)(res << 1);
 			break;
 	}
 	data[0] = (uint8_t)res;
-	data[1] = (uint8_t)((uint16_t)res >> 8);
+	data[1] = (uint8_t)(res >> 8);
 	sreg[S_C] = c;
 	sreg[S_Z] = res == 0;
 	DISPATCH_PURE(2, ip + 1);
@@ -1168,52 +899,28 @@ op_andi: {
 	DISPATCH_PURE(1, ip + 1);
 }
 
-op_ldd_z: {
-	uint16_t addr = (uint16_t)((data[R_ZL] | (data[R_ZH] << 8)) + ip->r);
-	if (likely(addr > ioend && addr <= ramend && !has_gdb)) {
-		data[ip->d] = data[addr];
+op_ldd: {
+	uint8_t d = ip->d, reg = (uint8_t)ip->imm;
+	uint16_t addr = (uint16_t)((data[reg] | (data[reg + 1] << 8)) + ip->r);
+	if (likely(FAST_RAM_READ_OK(addr))) {
+		data[d] = data[addr];
 		DISPATCH_PURE(2, ip + 1);
 	}
 	SYNC_BEFORE_CALL();
-	data[ip->d] = _avr_get_ram_slow(avr, addr);
-	DISPATCH_AFTER_CALL(2, ip + 1);
+	data[d] = _avr_get_ram_slow(avr, addr);
+	DISPATCH_AFTER_CALL(2, (avr_flashaddr_t)(cur_w + 1) << 1);
 }
 
-op_std_z: {
-	uint16_t addr = (uint16_t)((data[R_ZL] | (data[R_ZH] << 8)) + ip->r);
-	uint8_t v = data[ip->d];
-	if (likely(addr > ioend && addr <= ramend && !has_gdb && !has_sram_tp &&
-			   (addr >= MAX_IOs + 32 || !avr->io[AVR_DATA_TO_IO(addr)].irq))) {
+op_std: {
+	uint8_t reg = (uint8_t)ip->imm, v = data[ip->d];
+	uint16_t addr = (uint16_t)((data[reg] | (data[reg + 1] << 8)) + ip->r);
+	if (likely(FAST_RAM_WRITE_OK(addr))) {
 		data[addr] = v;
 		DISPATCH_PURE(2, ip + 1);
 	}
 	SYNC_BEFORE_CALL();
 	_avr_set_ram_slow(avr, addr, v);
-	DISPATCH_AFTER_CALL(2, ip + 1);
-}
-
-op_ldd_y: {
-	uint16_t addr = (uint16_t)((data[R_YL] | (data[R_YH] << 8)) + ip->r);
-	if (likely(addr > ioend && addr <= ramend && !has_gdb)) {
-		data[ip->d] = data[addr];
-		DISPATCH_PURE(2, ip + 1);
-	}
-	SYNC_BEFORE_CALL();
-	data[ip->d] = _avr_get_ram_slow(avr, addr);
-	DISPATCH_AFTER_CALL(2, ip + 1);
-}
-
-op_std_y: {
-	uint16_t addr = (uint16_t)((data[R_YL] | (data[R_YH] << 8)) + ip->r);
-	uint8_t v = data[ip->d];
-	if (likely(addr > ioend && addr <= ramend && !has_gdb && !has_sram_tp &&
-			   (addr >= MAX_IOs + 32 || !avr->io[AVR_DATA_TO_IO(addr)].irq))) {
-		data[addr] = v;
-		DISPATCH_PURE(2, ip + 1);
-	}
-	SYNC_BEFORE_CALL();
-	_avr_set_ram_slow(avr, addr, v);
-	DISPATCH_AFTER_CALL(2, ip + 1);
+	DISPATCH_AFTER_CALL(2, (avr_flashaddr_t)(cur_w + 1) << 1);
 }
 
 op_sreg_bit:
@@ -1224,7 +931,7 @@ op_sei_cli:
 	avr_sreg_set(avr, S_I, ip->r);
 	if (unlikely(avr->interrupt_state != 0)) {
 		avr->pc = (uint32_t)(ip - base) << 1;
-		avr->cycle = (avr_cycle_count_t)((int64_t)end_cycle - rem + 1);
+		avr->cycle = end_cycle - (avr_cycle_count_t)rem + 1;
 		return (uint32_t)((ip + 1) - base) << 1;
 	}
 	DISPATCH_PURE(1, ip + 1);
@@ -1233,7 +940,7 @@ op_sleep:
 	SYNC_BEFORE_CALL();
 	if (!avr_has_pending_interrupts(avr) || !sreg[S_I])
 		avr->state = cpu_Sleeping;
-	DISPATCH_AFTER_CALL(1, ip + 1);
+	DISPATCH_AFTER_CALL(1, (avr_flashaddr_t)(cur_w + 1) << 1);
 
 op_break:
 	SYNC_BEFORE_CALL();
@@ -1241,45 +948,43 @@ op_break:
 		avr->state = cpu_Stopped;
 		avr_gdb_handle_break(avr);
 	}
-	DISPATCH_AFTER_CALL(1, ip + 1);
+	DISPATCH_AFTER_CALL(1, (avr_flashaddr_t)(cur_w + 1) << 1);
 
 op_wdr:
 	SYNC_BEFORE_CALL();
-	if (likely(avr->watchdog_reset_cb))
-		avr->watchdog_reset_cb(avr, avr->watchdog_reset_param);
+	if (likely(avr->watchdog))
+		avr->watchdog->ioctl(avr->watchdog, AVR_IOCTL_WATCHDOG_RESET, 0);
 	else
 		avr_ioctl(avr, AVR_IOCTL_WATCHDOG_RESET, 0);
-	DISPATCH_AFTER_CALL(1, ip + 1);
+	DISPATCH_AFTER_CALL(1, (avr_flashaddr_t)(cur_w + 1) << 1);
 
-op_spm: {
-	avr_flashaddr_t next_pc = (uint32_t)((ip + 1) - base) << 1;
+op_spm:
 	SYNC_BEFORE_CALL();
 	avr_ioctl(avr, AVR_IOCTL_FLASH_SPM, 0);
-	avr->cycle += 1;
-	return next_pc;
-}
+	DISPATCH_AFTER_CALL(1, (avr_flashaddr_t)(cur_w + 1) << 1);
 
 op_ijmp_icall: {
-	int e = ip->d;
-	int p = ip->r;
-	if (e && !avr->eind) {
+	int e = ip->d, p = ip->r, slow = 0;
+	avr_flashaddr_t ret_pc = (uint32_t)((ip + 1) - base) << 1;
+	if (unlikely(e && !avr->eind)) {
 		SYNC_BEFORE_CALL();
 		_avr_invalid_opcode(avr);
+		ret_pc = avr->pc;
+		slow = 1;
 	}
 	uint32_t z = data[R_ZL] | (data[R_ZH] << 8);
 	if (e)
 		z |= data[avr->eind] << 16;
 	int cyc = 2;
-	const avr_decoded_insn_t * target = base + (z < flash_words ? z : flash_words);
 	if (p) {
-		avr_flashaddr_t ret_pc = (uint32_t)((ip + 1) - base) << 1;
-		SYNC_BEFORE_CALL();
+		if (!slow)
+			SYNC_BEFORE_CALL();
 		cyc += _avr_push_addr(avr, ret_pc) - 1;
-		DISPATCH_AFTER_CALL(cyc, target);
+		DISPATCH_AFTER_CALL(cyc, z << 1);
 	}
-	if (unlikely(e && !avr->eind))
-		DISPATCH_AFTER_CALL(cyc, target);
-	DISPATCH_PURE(cyc, target);
+	if (unlikely(slow))
+		DISPATCH_AFTER_CALL(cyc, z << 1);
+	DISPATCH_PURE(cyc, base + (z < flash_words ? z : flash_words));
 }
 
 op_ret: {
@@ -1290,6 +995,7 @@ op_ret: {
 			uint16_t new_sp = sp + 1;
 			data[R_SPL] = new_sp;
 			data[R_SPH] = new_sp >> 8;
+			/* Clamp OOB return target to OP_OOB sentinel (also avoids OOB JMP_TO_SELF) */
 			const avr_decoded_insn_t * target =
 				base + (res < flash_words ? res : flash_words);
 			DISPATCH_PURE(4, target);
@@ -1297,9 +1003,7 @@ op_ret: {
 	}
 	SYNC_BEFORE_CALL();
 	avr_flashaddr_t new_pc = _avr_pop_addr(avr);
-	uint32_t tw = new_pc >> 1;
-	const avr_decoded_insn_t * target = base + (tw < flash_words ? tw : flash_words);
-	DISPATCH_AFTER_CALL(2 + avr->address_size, target);
+	DISPATCH_AFTER_CALL(2 + avr->address_size, new_pc);
 }
 
 op_reti: {
@@ -1307,51 +1011,50 @@ op_reti: {
 	avr_sreg_set(avr, S_I, 1);
 	avr_interrupt_reti(avr);
 	avr_flashaddr_t new_pc = _avr_pop_addr(avr);
-	uint32_t tw = new_pc >> 1;
-	const avr_decoded_insn_t * target = base + (tw < flash_words ? tw : flash_words);
-	DISPATCH_AFTER_CALL(2 + avr->address_size, target);
+	DISPATCH_AFTER_CALL(2 + avr->address_size, new_pc);
 }
 
 op_lpm: {
+	uint8_t d = ip->d, postinc = ip->r;
 	uint16_t z = data[R_ZL] | (data[R_ZH] << 8);
 	uint8_t v = avr->flash[z];
-	if (unlikely(avr->selfprgen_active)) {
+	int slow = 0;
+	if (unlikely(avr_regbit_get(avr, avr->selfprgen))) {
 		SYNC_BEFORE_CALL();
 		avr_ioctl(avr, AVR_IOCTL_FLASH_LPM, &v);
-		data[ip->d] = v;
-		if (ip->r) {
-			z++;
-			data[R_ZH] = z >> 8;
-			data[R_ZL] = z;
-		}
-		DISPATCH_AFTER_CALL(3, ip + 1);
+		slow = 1;
 	}
-	data[ip->d] = v;
-	if (ip->r) {
+	data[d] = v;
+	if (postinc) {
 		z++;
 		data[R_ZH] = z >> 8;
 		data[R_ZL] = z;
 	}
+	if (unlikely(slow))
+		DISPATCH_AFTER_CALL(3, (avr_flashaddr_t)(cur_w + 1) << 1);
 	DISPATCH_PURE(3, ip + 1);
 }
 
 op_elpm: {
-	int slow = avr->selfprgen_active;
+	uint8_t d = ip->d, postinc = ip->r;
+	int slow = 0;
+	avr_flashaddr_t next_pc = (uint32_t)((ip + 1) - base) << 1;
 	if (unlikely(!avr->rampz)) {
 		SYNC_BEFORE_CALL();
 		_avr_invalid_opcode(avr);
+		next_pc = avr->pc;
 		slow = 1;
 	}
 	uint32_t z = data[R_ZL] | (data[R_ZH] << 8) | (data[avr->rampz] << 16);
 	uint8_t v = avr->flash[z];
-	if (unlikely(avr->selfprgen_active)) {
+	if (unlikely(avr_regbit_get(avr, avr->selfprgen))) {
 		if (!slow)
 			SYNC_BEFORE_CALL();
 		avr_ioctl(avr, AVR_IOCTL_FLASH_LPM, &v);
 		slow = 1;
 	}
-	data[ip->d] = v;
-	if (ip->r) {
+	data[d] = v;
+	if (postinc) {
 		z++;
 		if (!slow)
 			SYNC_BEFORE_CALL();
@@ -1361,108 +1064,103 @@ op_elpm: {
 			data[avr->rampz] = z >> 16;
 		data[R_ZH] = z >> 8;
 		data[R_ZL] = z;
-		DISPATCH_AFTER_CALL(3, ip + 1);
+		slow = 1;
 	}
 	if (unlikely(slow))
-		DISPATCH_AFTER_CALL(3, ip + 1);
+		DISPATCH_AFTER_CALL(3, next_pc);
 	DISPATCH_PURE(3, ip + 1);
 }
 
 op_lds: {
+	uint8_t d = ip->d;
 	uint16_t addr = (uint16_t)ip->imm32;
-	if (likely(addr > ioend && addr <= ramend && !has_gdb)) {
-		data[ip->d] = data[addr];
+	if (likely(FAST_RAM_READ_OK(addr))) {
+		data[d] = data[addr];
 		DISPATCH_PURE(2, ip + 2);
 	}
 	SYNC_BEFORE_CALL();
-	data[ip->d] = _avr_get_ram_slow(avr, addr);
-	DISPATCH_AFTER_CALL(2, ip + 2);
+	data[d] = _avr_get_ram_slow(avr, addr);
+	DISPATCH_AFTER_CALL(2, (avr_flashaddr_t)(cur_w + 2) << 1);
 }
 
 op_sts: {
 	uint16_t addr = (uint16_t)ip->imm32;
 	uint8_t v = data[ip->d];
-	if (likely(addr > ioend && addr <= ramend && !has_gdb && !has_sram_tp &&
-			   (addr >= MAX_IOs + 32 || !avr->io[AVR_DATA_TO_IO(addr)].irq))) {
+	if (likely(FAST_RAM_WRITE_OK(addr))) {
 		data[addr] = v;
 		DISPATCH_PURE(2, ip + 2);
 	}
 	SYNC_BEFORE_CALL();
 	_avr_set_ram_slow(avr, addr, v);
-	DISPATCH_AFTER_CALL(2, ip + 2);
+	DISPATCH_AFTER_CALL(2, (avr_flashaddr_t)(cur_w + 2) << 1);
 }
 
 op_ld_plain: {
-	uint8_t reg = ip->r;
+	uint8_t d = ip->d, reg = ip->r;
 	uint16_t addr = (data[reg + 1] << 8) | data[reg];
-	if (likely(addr > ioend && addr <= ramend && !has_gdb)) {
-		data[ip->d] = data[addr];
+	if (likely(FAST_RAM_READ_OK(addr))) {
+		data[d] = data[addr];
 		DISPATCH_PURE(2, ip + 1);
 	}
 	SYNC_BEFORE_CALL();
-	data[ip->d] = _avr_get_ram_slow(avr, addr);
-	DISPATCH_AFTER_CALL(2, ip + 1);
+	data[d] = _avr_get_ram_slow(avr, addr);
+	DISPATCH_AFTER_CALL(2, (avr_flashaddr_t)(cur_w + 1) << 1);
 }
 
 op_ld_postinc: {
-	uint8_t reg = ip->r;
+	uint8_t d = ip->d, reg = ip->r;
 	uint16_t addr = (data[reg + 1] << 8) | data[reg];
-	if (likely(addr > ioend && addr <= ramend && !has_gdb)) {
+	uint16_t next = addr + 1;
+	if (likely(FAST_RAM_READ_OK(addr))) {
 		uint8_t vd = data[addr];
-		uint16_t next = addr + 1;
 		data[reg + 1] = next >> 8;
 		data[reg] = next;
-		data[ip->d] = vd;
+		data[d] = vd;
 		DISPATCH_PURE(2, ip + 1);
 	}
 	SYNC_BEFORE_CALL();
 	uint8_t vd = _avr_get_ram_slow(avr, addr);
-	uint16_t next = addr + 1;
 	data[reg + 1] = next >> 8;
 	data[reg] = next;
-	data[ip->d] = vd;
-	DISPATCH_AFTER_CALL(2, ip + 1);
+	data[d] = vd;
+	DISPATCH_AFTER_CALL(2, (avr_flashaddr_t)(cur_w + 1) << 1);
 }
 
 op_ld_predec: {
-	uint8_t reg = ip->r;
+	uint8_t d = ip->d, reg = ip->r;
 	uint16_t addr = ((data[reg + 1] << 8) | data[reg]) - 1;
-	if (likely(addr > ioend && addr <= ramend && !has_gdb)) {
+	if (likely(FAST_RAM_READ_OK(addr))) {
 		uint8_t vd = data[addr];
 		data[reg + 1] = addr >> 8;
 		data[reg] = addr;
-		data[ip->d] = vd;
+		data[d] = vd;
 		DISPATCH_PURE(2, ip + 1);
 	}
 	SYNC_BEFORE_CALL();
 	uint8_t vd = _avr_get_ram_slow(avr, addr);
 	data[reg + 1] = addr >> 8;
 	data[reg] = addr;
-	data[ip->d] = vd;
-	DISPATCH_AFTER_CALL(2, ip + 1);
+	data[d] = vd;
+	DISPATCH_AFTER_CALL(2, (avr_flashaddr_t)(cur_w + 1) << 1);
 }
 
 op_st_plain: {
-	uint8_t reg = ip->r;
+	uint8_t reg = ip->r, vd = data[ip->d];
 	uint16_t addr = (data[reg + 1] << 8) | data[reg];
-	uint8_t vd = data[ip->d];
-	if (likely(addr > ioend && addr <= ramend && !has_gdb && !has_sram_tp &&
-			   (addr >= MAX_IOs + 32 || !avr->io[AVR_DATA_TO_IO(addr)].irq))) {
+	if (likely(FAST_RAM_WRITE_OK(addr))) {
 		data[addr] = vd;
 		DISPATCH_PURE(2, ip + 1);
 	}
 	SYNC_BEFORE_CALL();
 	_avr_set_ram_slow(avr, addr, vd);
-	DISPATCH_AFTER_CALL(2, ip + 1);
+	DISPATCH_AFTER_CALL(2, (avr_flashaddr_t)(cur_w + 1) << 1);
 }
 
 op_st_postinc: {
-	uint8_t reg = ip->r;
+	uint8_t reg = ip->r, vd = data[ip->d];
 	uint16_t addr = (data[reg + 1] << 8) | data[reg];
-	uint8_t vd = data[ip->d];
 	uint16_t next = addr + 1;
-	if (likely(addr > ioend && addr <= ramend && !has_gdb && !has_sram_tp &&
-			   (addr >= MAX_IOs + 32 || !avr->io[AVR_DATA_TO_IO(addr)].irq))) {
+	if (likely(FAST_RAM_WRITE_OK(addr))) {
 		data[addr] = vd;
 		data[reg + 1] = next >> 8;
 		data[reg] = next;
@@ -1472,15 +1170,13 @@ op_st_postinc: {
 	_avr_set_ram_slow(avr, addr, vd);
 	data[reg + 1] = next >> 8;
 	data[reg] = next;
-	DISPATCH_AFTER_CALL(2, ip + 1);
+	DISPATCH_AFTER_CALL(2, (avr_flashaddr_t)(cur_w + 1) << 1);
 }
 
 op_st_predec: {
-	uint8_t reg = ip->r;
+	uint8_t reg = ip->r, vd = data[ip->d];
 	uint16_t addr = ((data[reg + 1] << 8) | data[reg]) - 1;
-	uint8_t vd = data[ip->d];
-	if (likely(addr > ioend && addr <= ramend && !has_gdb && !has_sram_tp &&
-			   (addr >= MAX_IOs + 32 || !avr->io[AVR_DATA_TO_IO(addr)].irq))) {
+	if (likely(FAST_RAM_WRITE_OK(addr))) {
 		data[addr] = vd;
 		data[reg + 1] = addr >> 8;
 		data[reg] = addr;
@@ -1490,30 +1186,30 @@ op_st_predec: {
 	_avr_set_ram_slow(avr, addr, vd);
 	data[reg + 1] = addr >> 8;
 	data[reg] = addr;
-	DISPATCH_AFTER_CALL(2, ip + 1);
+	DISPATCH_AFTER_CALL(2, (avr_flashaddr_t)(cur_w + 1) << 1);
 }
 
 op_pop: {
+	uint8_t d = ip->d;
 	if (likely(fast_sp)) {
 		uint16_t sp = (data[R_SPL] | (data[R_SPH] << 8)) + 1;
 		if (likely(sp > ioend && sp <= ramend)) {
-			data[ip->d] = data[sp];
+			data[d] = data[sp];
 			data[R_SPL] = sp;
 			data[R_SPH] = sp >> 8;
 			DISPATCH_PURE(2, ip + 1);
 		}
 	}
 	SYNC_BEFORE_CALL();
-	data[ip->d] = _avr_pop8_slow(avr);
-	DISPATCH_AFTER_CALL(2, ip + 1);
+	data[d] = _avr_pop8_slow(avr);
+	DISPATCH_AFTER_CALL(2, (avr_flashaddr_t)(cur_w + 1) << 1);
 }
 
 op_push: {
 	uint8_t vd = data[ip->d];
 	if (likely(fast_sp)) {
 		uint16_t sp = data[R_SPL] | (data[R_SPH] << 8);
-		if (likely(sp > ioend && sp <= ramend &&
-				   (sp >= MAX_IOs + 32 || !avr->io[AVR_DATA_TO_IO(sp)].irq))) {
+		if (likely(FAST_RAM_WRITE_OK(sp))) {
 			data[sp] = vd;
 			sp--;
 			data[R_SPL] = sp;
@@ -1523,7 +1219,7 @@ op_push: {
 	}
 	SYNC_BEFORE_CALL();
 	_avr_push8_slow(avr, vd);
-	DISPATCH_AFTER_CALL(2, ip + 1);
+	DISPATCH_AFTER_CALL(2, (avr_flashaddr_t)(cur_w + 1) << 1);
 }
 
 op_com: {
@@ -1596,26 +1292,23 @@ op_jmp:
 	DISPATCH_PURE(3, base + ip->imm32);
 
 op_call: {
-	const avr_decoded_insn_t * target = base + ip->imm32;
+	uint32_t target_w = ip->imm32;
 	if (likely(fast_sp && avr->address_size == 2)) {
 		uint16_t sp = data[R_SPL] | (data[R_SPH] << 8);
-		if (likely(sp > ioend + 1 && sp <= ramend &&
-				   (sp >= MAX_IOs + 32 ||
-				    (!avr->io[AVR_DATA_TO_IO(sp)].irq &&
-				     !avr->io[AVR_DATA_TO_IO(sp - 1)].irq)))) {
+		if (likely(FAST_SP_PUSH2_OK(sp))) {
 			uint16_t ret_word = (uint16_t)((ip + 2) - base);
 			data[sp] = (uint8_t)ret_word;
 			data[sp - 1] = (uint8_t)(ret_word >> 8);
 			sp -= 2;
 			data[R_SPL] = sp;
 			data[R_SPH] = sp >> 8;
-			DISPATCH_PURE(4, target);
+			DISPATCH_PURE(4, base + target_w);
 		}
 	}
 	avr_flashaddr_t ret_pc = (uint32_t)((ip + 2) - base) << 1;
 	SYNC_BEFORE_CALL();
 	int pushed = _avr_push_addr(avr, ret_pc);
-	DISPATCH_AFTER_CALL(2 + pushed, target);
+	DISPATCH_AFTER_CALL(2 + pushed, (avr_flashaddr_t)target_w << 1);
 }
 
 op_adiw: {
@@ -1643,10 +1336,8 @@ op_sbiw: {
 }
 
 op_cbi: {
-	uint8_t io = ip->r;
-	uint8_t io_idx = io - 32;
-	uint8_t bit = (uint8_t)ip->imm;
-	uint8_t mask = ip->d;
+	uint8_t io = ip->r, io_idx = io - 32;
+	uint8_t bit = (uint8_t)ip->imm, mask = ip->d;
 	SYNC_BEFORE_CALL();
 	if (unlikely(avr->bit_io[io_idx].c &&
 				 avr->bit_io[io_idx].c(avr, bit, 0, avr->bit_io[io_idx].param))) {
@@ -1655,33 +1346,26 @@ op_cbi: {
 		uint8_t res = _avr_get_ram_slow(avr, io) & ~mask;
 		_avr_set_io_slow(avr, io, res);
 	}
-	DISPATCH_AFTER_CALL(2, ip + 1);
+	DISPATCH_AFTER_CALL(2, (avr_flashaddr_t)(cur_w + 1) << 1);
 }
 
 op_sbic: {
-	uint8_t io = ip->r;
-	uint8_t mask = ip->d;
+	uint8_t io = ip->r, mask = ip->d;
+	int skip = ip->imm;
 	if (likely(!avr->io[io - 32].r.c && !has_gdb)) {
-		if (!(data[io] & mask)) {
-			int skip = ip->imm;
+		if (!(data[io] & mask))
 			DISPATCH_PURE(skip, ip + skip);
-		}
 		DISPATCH_PURE(1, ip + 1);
 	}
 	SYNC_BEFORE_CALL();
-	uint8_t res = _avr_get_ram_slow(avr, io) & mask;
-	if (!res) {
-		int skip = ip->imm;
-		DISPATCH_AFTER_CALL(skip, ip + skip);
-	}
-	DISPATCH_AFTER_CALL(1, ip + 1);
+	if (!(_avr_get_ram_slow(avr, io) & mask))
+		DISPATCH_AFTER_CALL(skip, (avr_flashaddr_t)(cur_w + skip) << 1);
+	DISPATCH_AFTER_CALL(1, (avr_flashaddr_t)(cur_w + 1) << 1);
 }
 
 op_sbi: {
-	uint8_t io = ip->r;
-	uint8_t io_idx = io - 32;
-	uint8_t bit = (uint8_t)ip->imm;
-	uint8_t mask = ip->d;
+	uint8_t io = ip->r, io_idx = io - 32;
+	uint8_t bit = (uint8_t)ip->imm, mask = ip->d;
 	SYNC_BEFORE_CALL();
 	if (unlikely(avr->bit_io[io_idx].c &&
 				 avr->bit_io[io_idx].c(avr, bit, 1, avr->bit_io[io_idx].param))) {
@@ -1690,26 +1374,21 @@ op_sbi: {
 		uint8_t res = _avr_get_ram_slow(avr, io) | mask;
 		_avr_set_io_slow(avr, io, res);
 	}
-	DISPATCH_AFTER_CALL(2, ip + 1);
+	DISPATCH_AFTER_CALL(2, (avr_flashaddr_t)(cur_w + 1) << 1);
 }
 
 op_sbis: {
-	uint8_t io = ip->r;
-	uint8_t mask = ip->d;
+	uint8_t io = ip->r, mask = ip->d;
+	int skip = ip->imm;
 	if (likely(!avr->io[io - 32].r.c && !has_gdb)) {
-		if (data[io] & mask) {
-			int skip = ip->imm;
+		if (data[io] & mask)
 			DISPATCH_PURE(skip, ip + skip);
-		}
 		DISPATCH_PURE(1, ip + 1);
 	}
 	SYNC_BEFORE_CALL();
-	uint8_t res = _avr_get_ram_slow(avr, io) & mask;
-	if (res) {
-		int skip = ip->imm;
-		DISPATCH_AFTER_CALL(skip, ip + skip);
-	}
-	DISPATCH_AFTER_CALL(1, ip + 1);
+	if (_avr_get_ram_slow(avr, io) & mask)
+		DISPATCH_AFTER_CALL(skip, (avr_flashaddr_t)(cur_w + skip) << 1);
+	DISPATCH_AFTER_CALL(1, (avr_flashaddr_t)(cur_w + 1) << 1);
 }
 
 op_mul: {
@@ -1722,19 +1401,18 @@ op_mul: {
 }
 
 op_in: {
-	uint8_t io = ip->r;
+	uint8_t d = ip->d, io = ip->r;
 	if (likely(io != R_SREG && !avr->io[io - 32].r.c && !has_gdb)) {
-		data[ip->d] = data[io];
+		data[d] = data[io];
 		DISPATCH_PURE(1, ip + 1);
 	}
 	SYNC_BEFORE_CALL();
-	data[ip->d] = _avr_get_ram_slow(avr, io);
-	DISPATCH_AFTER_CALL(1, ip + 1);
+	data[d] = _avr_get_ram_slow(avr, io);
+	DISPATCH_AFTER_CALL(1, (avr_flashaddr_t)(cur_w + 1) << 1);
 }
 
 op_out: {
-	uint8_t io = ip->r;
-	uint8_t v = data[ip->d];
+	uint8_t io = ip->r, v = data[ip->d];
 	if (likely(io != R_SREG && !avr->io[io - 32].w.c &&
 			   !avr->io[io - 32].irq && !has_sram_tp)) {
 		data[io] = v;
@@ -1742,42 +1420,35 @@ op_out: {
 	}
 	SYNC_BEFORE_CALL();
 	_avr_set_io_slow(avr, io, v);
-	DISPATCH_AFTER_CALL(1, ip + 1);
+	DISPATCH_AFTER_CALL(1, (avr_flashaddr_t)(cur_w + 1) << 1);
 }
 
 op_rjmp:
 	DISPATCH_PURE(2, base + ip->imm32);
 
 op_rcall: {
-	const avr_decoded_insn_t * target = base + ip->imm32;
+	uint32_t target_w = ip->imm32;
 	if (likely(fast_sp && avr->address_size == 2)) {
 		uint16_t sp = data[R_SPL] | (data[R_SPH] << 8);
-		if (likely(sp > ioend + 1 && sp <= ramend &&
-				   (sp >= MAX_IOs + 32 ||
-				    (!avr->io[AVR_DATA_TO_IO(sp)].irq &&
-				     !avr->io[AVR_DATA_TO_IO(sp - 1)].irq)))) {
+		if (likely(FAST_SP_PUSH2_OK(sp))) {
 			uint16_t ret_word = (uint16_t)((ip + 1) - base);
 			data[sp] = (uint8_t)ret_word;
 			data[sp - 1] = (uint8_t)(ret_word >> 8);
 			sp -= 2;
 			data[R_SPL] = sp;
 			data[R_SPH] = sp >> 8;
-			DISPATCH_PURE(3, target);
+			DISPATCH_PURE(3, base + target_w);
 		}
 	}
 	avr_flashaddr_t ret_pc = (uint32_t)((ip + 1) - base) << 1;
 	SYNC_BEFORE_CALL();
 	int pushed = _avr_push_addr(avr, ret_pc);
-	DISPATCH_AFTER_CALL(1 + pushed, target);
+	DISPATCH_AFTER_CALL(1 + pushed, (avr_flashaddr_t)target_w << 1);
 }
 
 op_ldi:
 	data[ip->d] = ip->r;
 	DISPATCH_PURE(1, ip + 1);
-
-op_overflow:
-	printf("FLASH overflow, soft reset\n");
-	DISPATCH_PURE(1, base);
 
 op_brbs:
 	if (sreg[ip->d])
@@ -1790,8 +1461,7 @@ op_brbc:
 	DISPATCH_PURE(1, ip + 1);
 
 op_bld: {
-	uint8_t vd = data[ip->d];
-	uint8_t mask = ip->r;
+	uint8_t vd = data[ip->d], mask = ip->r;
 	data[ip->d] = (vd & ~mask) | (sreg[S_T] ? mask : 0);
 	DISPATCH_PURE(1, ip + 1);
 }
@@ -1817,202 +1487,123 @@ op_sbrs:
 op_sbrc_rjmp:
 	if (!(data[ip->d] & ip->r))
 		DISPATCH_PURE(2, ip + 2);
-	if (unlikely(rem <= 1))
-		DISPATCH_PURE(1, ip + 1);
-	if (ip->imm32 == (uint32_t)(ip - base)) {
-		int64_t iters = (rem - 1) / 3;
-		rem -= iters * 3;
-		if (rem == 1)
-			DISPATCH_PURE(1, ip + 1);
-		DISPATCH_FUSED(3, ip, ip + 1);
-	}
-	DISPATCH_FUSED(3, base + ip->imm32, ip + 1);
+	DISPATCH_SKIP_RJMP_NOT_TAKEN();
 
 op_sbrs_rjmp:
 	if (data[ip->d] & ip->r)
 		DISPATCH_PURE(2, ip + 2);
-	if (unlikely(rem <= 1))
-		DISPATCH_PURE(1, ip + 1);
-	if (ip->imm32 == (uint32_t)(ip - base)) {
-		int64_t iters = (rem - 1) / 3;
-		rem -= iters * 3;
-		if (rem == 1)
-			DISPATCH_PURE(1, ip + 1);
-		DISPATCH_FUSED(3, ip, ip + 1);
-	}
-	DISPATCH_FUSED(3, base + ip->imm32, ip + 1);
+	DISPATCH_SKIP_RJMP_NOT_TAKEN();
 
 op_sbic_rjmp: {
-	uint8_t io = ip->r;
-	uint8_t mask = ip->d;
+	uint8_t io = ip->r, mask = ip->d;
 	if (likely(!avr->io[io - 32].r.c && !has_gdb)) {
 		if (!(data[io] & mask))
 			DISPATCH_PURE(2, ip + 2);
-		if (unlikely(rem <= 1))
-			DISPATCH_PURE(1, ip + 1);
-		if (ip->imm32 == (uint32_t)(ip - base)) {
-			int64_t iters = (rem - 1) / 3;
-			rem -= iters * 3;
-			if (rem == 1)
-				DISPATCH_PURE(1, ip + 1);
-			DISPATCH_FUSED(3, ip, ip + 1);
-		}
-		DISPATCH_FUSED(3, base + ip->imm32, ip + 1);
+		DISPATCH_SKIP_RJMP_NOT_TAKEN();
 	}
 	SYNC_BEFORE_CALL();
-	uint8_t res = _avr_get_ram_slow(avr, io) & mask;
-	if (!res)
-		DISPATCH_AFTER_CALL(2, ip + 2);
-	DISPATCH_AFTER_CALL(1, ip + 1);
+	if (!(_avr_get_ram_slow(avr, io) & mask))
+		DISPATCH_AFTER_CALL(2, (avr_flashaddr_t)(cur_w + 2) << 1);
+	DISPATCH_AFTER_CALL(1, (avr_flashaddr_t)(cur_w + 1) << 1);
 }
 
 op_sbis_rjmp: {
-	uint8_t io = ip->r;
-	uint8_t mask = ip->d;
+	uint8_t io = ip->r, mask = ip->d;
 	if (likely(!avr->io[io - 32].r.c && !has_gdb)) {
 		if (data[io] & mask)
 			DISPATCH_PURE(2, ip + 2);
-		if (unlikely(rem <= 1))
-			DISPATCH_PURE(1, ip + 1);
-		if (ip->imm32 == (uint32_t)(ip - base)) {
-			int64_t iters = (rem - 1) / 3;
-			rem -= iters * 3;
-			if (rem == 1)
-				DISPATCH_PURE(1, ip + 1);
-			DISPATCH_FUSED(3, ip, ip + 1);
-		}
-		DISPATCH_FUSED(3, base + ip->imm32, ip + 1);
+		DISPATCH_SKIP_RJMP_NOT_TAKEN();
 	}
 	SYNC_BEFORE_CALL();
-	uint8_t res = _avr_get_ram_slow(avr, io) & mask;
-	if (res)
-		DISPATCH_AFTER_CALL(2, ip + 2);
-	DISPATCH_AFTER_CALL(1, ip + 1);
+	if (_avr_get_ram_slow(avr, io) & mask)
+		DISPATCH_AFTER_CALL(2, (avr_flashaddr_t)(cur_w + 2) << 1);
+	DISPATCH_AFTER_CALL(1, (avr_flashaddr_t)(cur_w + 1) << 1);
 }
 
-op_cpi_brne: {
-	uint8_t vh = data[ip->d], k = ip->r;
-	uint8_t res = vh - k;
-	_avr_flags_sub_zns(avr, res, vh, k);
-	if (unlikely(rem <= 1))
-		DISPATCH_PURE(1, ip + 1);
-	if (res != 0)
-		DISPATCH_FUSED(3, base + ip->imm32, ip + 1);
-	DISPATCH_FUSED(2, ip + 2, ip + 1);
+#define DEF_CPI_BR(lbl, cond) \
+lbl: { \
+	uint8_t vh = data[ip->d], k = ip->r, res = vh - k; \
+	_avr_flags_sub_zns(avr, res, vh, k); \
+	DISPATCH_FUSED_BR(1, cond); \
 }
 
-op_cpi_breq: {
-	uint8_t vh = data[ip->d], k = ip->r;
-	uint8_t res = vh - k;
-	_avr_flags_sub_zns(avr, res, vh, k);
-	if (unlikely(rem <= 1))
-		DISPATCH_PURE(1, ip + 1);
-	if (res == 0)
-		DISPATCH_FUSED(3, base + ip->imm32, ip + 1);
-	DISPATCH_FUSED(2, ip + 2, ip + 1);
+#define DEF_CP_BR(lbl, cond) \
+lbl: { \
+	uint8_t vd = data[ip->d], vr = data[ip->r], res = vd - vr; \
+	_avr_flags_sub_zns(avr, res, vd, vr); \
+	DISPATCH_FUSED_BR(1, cond); \
 }
 
-op_cpi_brcs: {
-	uint8_t vh = data[ip->d], k = ip->r;
-	uint8_t res = vh - k;
-	_avr_flags_sub_zns(avr, res, vh, k);
-	if (unlikely(rem <= 1))
-		DISPATCH_PURE(1, ip + 1);
-	if (vh < k)
-		DISPATCH_FUSED(3, base + ip->imm32, ip + 1);
-	DISPATCH_FUSED(2, ip + 2, ip + 1);
+#define DEF_SUBI_BR(lbl, cond) \
+lbl: { \
+	uint8_t vh = data[ip->d], k = ip->r, res = vh - k; \
+	data[ip->d] = res; \
+	_avr_flags_sub_zns(avr, res, vh, k); \
+	DISPATCH_FUSED_BR(1, cond); \
 }
 
-op_cpi_brcc: {
-	uint8_t vh = data[ip->d], k = ip->r;
-	uint8_t res = vh - k;
-	_avr_flags_sub_zns(avr, res, vh, k);
-	if (unlikely(rem <= 1))
-		DISPATCH_PURE(1, ip + 1);
-	if (vh >= k)
-		DISPATCH_FUSED(3, base + ip->imm32, ip + 1);
-	DISPATCH_FUSED(2, ip + 2, ip + 1);
+#define DEF_DEC_BR(lbl, cond) \
+lbl: { \
+	uint8_t res = data[ip->d] - 1; \
+	data[ip->d] = res; \
+	sreg[S_V] = res == 0x7f; \
+	_avr_flags_zns(avr, res); \
+	DISPATCH_FUSED_BR(1, cond); \
 }
 
-op_subi_brne: {
-	uint8_t vh = data[ip->d], k = ip->r;
-	uint8_t res = vh - k;
-	data[ip->d] = res;
-	_avr_flags_sub_zns(avr, res, vh, k);
-	if (unlikely(rem <= 1))
-		DISPATCH_PURE(1, ip + 1);
-	if (res != 0)
-		DISPATCH_FUSED(3, base + ip->imm32, ip + 1);
-	DISPATCH_FUSED(2, ip + 2, ip + 1);
+#define DEF_SBIW_BR(lbl, cond) \
+lbl: { \
+	uint8_t p = ip->d, k = ip->r; \
+	uint16_t vp = data[p] | (data[p + 1] << 8), res = vp - k; \
+	data[p + 1] = res >> 8; \
+	data[p] = res; \
+	sreg[S_V] = ((vp & ~res) >> 15) & 1; \
+	sreg[S_C] = ((res & ~vp) >> 15) & 1; \
+	_avr_flags_zns16(avr, res); \
+	DISPATCH_FUSED_BR(2, cond); \
 }
 
-op_subi_breq: {
-	uint8_t vh = data[ip->d], k = ip->r;
-	uint8_t res = vh - k;
-	data[ip->d] = res;
-	_avr_flags_sub_zns(avr, res, vh, k);
-	if (unlikely(rem <= 1))
-		DISPATCH_PURE(1, ip + 1);
-	if (res == 0)
-		DISPATCH_FUSED(3, base + ip->imm32, ip + 1);
-	DISPATCH_FUSED(2, ip + 2, ip + 1);
+#define DEF_TST_BR(lbl, cond) \
+lbl: { \
+	uint8_t res = data[ip->d]; \
+	_avr_flags_znv0s(avr, res); \
+	DISPATCH_FUSED_BR(1, cond); \
 }
 
-op_dec_brne: {
-	uint8_t res = data[ip->d] - 1;
-	data[ip->d] = res;
-	sreg[S_V] = res == 0x7f;
-	_avr_flags_zns(avr, res);
-	if (unlikely(rem <= 1))
-		DISPATCH_PURE(1, ip + 1);
-	if (res != 0)
-		DISPATCH_FUSED(3, base + ip->imm32, ip + 1);
-	DISPATCH_FUSED(2, ip + 2, ip + 1);
+#define DEF_ANDI_BR(lbl, cond) \
+lbl: { \
+	uint8_t res = data[ip->d] & ip->r; \
+	data[ip->d] = res; \
+	_avr_flags_znv0s(avr, res); \
+	DISPATCH_FUSED_BR(1, cond); \
 }
 
-op_dec_breq: {
-	uint8_t res = data[ip->d] - 1;
-	data[ip->d] = res;
-	sreg[S_V] = res == 0x7f;
-	_avr_flags_zns(avr, res);
-	if (unlikely(rem <= 1))
-		DISPATCH_PURE(1, ip + 1);
-	if (res == 0)
-		DISPATCH_FUSED(3, base + ip->imm32, ip + 1);
-	DISPATCH_FUSED(2, ip + 2, ip + 1);
-}
+DEF_CPI_BR(op_cpi_brne,   res != 0)
+DEF_CPI_BR(op_cpi_breq,   res == 0)
+DEF_CPI_BR(op_cpi_brcs,   vh < k)
+DEF_CPI_BR(op_cpi_brcc,   vh >= k)
+DEF_SUBI_BR(op_subi_brne, res != 0)
+DEF_SUBI_BR(op_subi_breq, res == 0)
+DEF_DEC_BR(op_dec_brne,   res != 0)
+DEF_DEC_BR(op_dec_breq,   res == 0)
+DEF_SBIW_BR(op_sbiw_brne, res != 0)
+DEF_SBIW_BR(op_sbiw_breq, res == 0)
+DEF_TST_BR(op_tst_breq,   res == 0)
+DEF_TST_BR(op_tst_brne,   res != 0)
+DEF_CP_BR(op_cp_brne,     res != 0)
+DEF_CP_BR(op_cp_breq,     res == 0)
+DEF_CP_BR(op_cp_brcs,     vd < vr)
+DEF_CP_BR(op_cp_brcc,     vd >= vr)
+DEF_ANDI_BR(op_andi_breq, res == 0)
+DEF_ANDI_BR(op_andi_brne, res != 0)
 
-op_sbiw_brne: {
-	uint8_t p = ip->d, k = ip->r;
-	uint16_t vp = data[p] | (data[p + 1] << 8);
-	uint16_t res = vp - k;
-	data[p + 1] = res >> 8;
-	data[p] = res;
-	sreg[S_V] = ((vp & ~res) >> 15) & 1;
-	sreg[S_C] = ((res & ~vp) >> 15) & 1;
-	_avr_flags_zns16(avr, res);
-	if (unlikely(rem <= 2))
-		DISPATCH_PURE(2, ip + 1);
-	if (res != 0)
-		DISPATCH_FUSED(4, base + ip->imm32, ip + 1);
-	DISPATCH_FUSED(3, ip + 2, ip + 1);
-}
-
-op_sbiw_breq: {
-	uint8_t p = ip->d, k = ip->r;
-	uint16_t vp = data[p] | (data[p + 1] << 8);
-	uint16_t res = vp - k;
-	data[p + 1] = res >> 8;
-	data[p] = res;
-	sreg[S_V] = ((vp & ~res) >> 15) & 1;
-	sreg[S_C] = ((res & ~vp) >> 15) & 1;
-	_avr_flags_zns16(avr, res);
-	if (unlikely(rem <= 2))
-		DISPATCH_PURE(2, ip + 1);
-	if (res == 0)
-		DISPATCH_FUSED(4, base + ip->imm32, ip + 1);
-	DISPATCH_FUSED(3, ip + 2, ip + 1);
-}
+#undef DEF_CPI_BR
+#undef DEF_CP_BR
+#undef DEF_SUBI_BR
+#undef DEF_DEC_BR
+#undef DEF_SBIW_BR
+#undef DEF_TST_BR
+#undef DEF_ANDI_BR
 
 op_add_adc: {
 	uint8_t d1 = ip->d, r1 = ip->r;
@@ -2023,7 +1614,7 @@ op_add_adc: {
 		_avr_flags_add_zns(avr, (uint8_t)sum1, vd1, vr1);
 		DISPATCH_PURE(1, ip + 1);
 	}
-	uint16_t p2 = (uint16_t)ip->imm;
+	uint16_t p2 = ip->imm;
 	uint8_t d2 = p2 & 0xff, r2 = p2 >> 8;
 	uint8_t vd2 = data[d2], vr2 = data[r2];
 	uint8_t res2 = vd2 + vr2 + (uint8_t)(sum1 >> 8);
@@ -2041,20 +1632,12 @@ op_subi_sbci: {
 		_avr_flags_sub_zns(avr, res1, vh1, k1);
 		DISPATCH_PURE(1, ip + 1);
 	}
-	uint16_t p2 = (uint16_t)ip->imm;
+	uint16_t p2 = ip->imm;
 	uint8_t d2 = p2 & 0xff, k2 = p2 >> 8;
 	uint8_t vh2 = data[d2];
 	uint8_t res2 = vh2 - k2 - (vh1 < k1);
 	data[d2] = res2;
-	sreg[S_Z] = (res1 == 0) & (res2 == 0);
-	uint8_t x = vh2 ^ k2;
-	uint8_t n = res2 >> 7;
-	uint8_t v = ((x & (vh2 ^ res2)) >> 7) & 1;
-	sreg[S_C] = (((~vh2 & k2) | (~x & res2)) >> 7) & 1;
-	sreg[S_N] = n;
-	sreg[S_V] = v;
-	sreg[S_S] = n ^ v;
-	sreg[S_H] = ((x ^ res2) >> 4) & 1;
+	_avr_flags_sub_pair(avr, res1, res2, vh2, k2);
 	DISPATCH_FUSED(2, ip + 2, ip + 1);
 }
 
@@ -2091,10 +1674,7 @@ op_lsr_ror: {
 op_push_pair: {
 	if (likely(fast_sp && rem > 2)) {
 		uint16_t sp = data[R_SPL] | (data[R_SPH] << 8);
-		if (likely(sp > ioend + 1 && sp <= ramend &&
-				   (sp >= MAX_IOs + 32 ||
-				    (!avr->io[AVR_DATA_TO_IO(sp)].irq &&
-				     !avr->io[AVR_DATA_TO_IO(sp - 1)].irq)))) {
+		if (likely(FAST_SP_PUSH2_OK(sp))) {
 			data[sp] = data[ip->d];
 			data[sp - 1] = data[ip->r];
 			sp -= 2;
@@ -2121,97 +1701,11 @@ op_pop_pair: {
 	goto op_pop;
 }
 
-op_tst_breq: {
-	uint8_t res = data[ip->d];
-	_avr_flags_znv0s(avr, res);
-	if (unlikely(rem <= 1))
-		DISPATCH_PURE(1, ip + 1);
-	if (res == 0)
-		DISPATCH_FUSED(3, base + ip->imm32, ip + 1);
-	DISPATCH_FUSED(2, ip + 2, ip + 1);
-}
-
-op_tst_brne: {
-	uint8_t res = data[ip->d];
-	_avr_flags_znv0s(avr, res);
-	if (unlikely(rem <= 1))
-		DISPATCH_PURE(1, ip + 1);
-	if (res != 0)
-		DISPATCH_FUSED(3, base + ip->imm32, ip + 1);
-	DISPATCH_FUSED(2, ip + 2, ip + 1);
-}
-
-op_cp_brne: {
-	uint8_t vd = data[ip->d], vr = data[ip->r];
-	uint8_t res = vd - vr;
-	_avr_flags_sub_zns(avr, res, vd, vr);
-	if (unlikely(rem <= 1))
-		DISPATCH_PURE(1, ip + 1);
-	if (res != 0)
-		DISPATCH_FUSED(3, base + ip->imm32, ip + 1);
-	DISPATCH_FUSED(2, ip + 2, ip + 1);
-}
-
-op_cp_breq: {
-	uint8_t vd = data[ip->d], vr = data[ip->r];
-	uint8_t res = vd - vr;
-	_avr_flags_sub_zns(avr, res, vd, vr);
-	if (unlikely(rem <= 1))
-		DISPATCH_PURE(1, ip + 1);
-	if (res == 0)
-		DISPATCH_FUSED(3, base + ip->imm32, ip + 1);
-	DISPATCH_FUSED(2, ip + 2, ip + 1);
-}
-
-op_cp_brcs: {
-	uint8_t vd = data[ip->d], vr = data[ip->r];
-	uint8_t res = vd - vr;
-	_avr_flags_sub_zns(avr, res, vd, vr);
-	if (unlikely(rem <= 1))
-		DISPATCH_PURE(1, ip + 1);
-	if (vd < vr)
-		DISPATCH_FUSED(3, base + ip->imm32, ip + 1);
-	DISPATCH_FUSED(2, ip + 2, ip + 1);
-}
-
-op_cp_brcc: {
-	uint8_t vd = data[ip->d], vr = data[ip->r];
-	uint8_t res = vd - vr;
-	_avr_flags_sub_zns(avr, res, vd, vr);
-	if (unlikely(rem <= 1))
-		DISPATCH_PURE(1, ip + 1);
-	if (vd >= vr)
-		DISPATCH_FUSED(3, base + ip->imm32, ip + 1);
-	DISPATCH_FUSED(2, ip + 2, ip + 1);
-}
-
-op_andi_breq: {
-	uint8_t res = data[ip->d] & ip->r;
-	data[ip->d] = res;
-	_avr_flags_znv0s(avr, res);
-	if (unlikely(rem <= 1))
-		DISPATCH_PURE(1, ip + 1);
-	if (res == 0)
-		DISPATCH_FUSED(3, base + ip->imm32, ip + 1);
-	DISPATCH_FUSED(2, ip + 2, ip + 1);
-}
-
-op_andi_brne: {
-	uint8_t res = data[ip->d] & ip->r;
-	data[ip->d] = res;
-	_avr_flags_znv0s(avr, res);
-	if (unlikely(rem <= 1))
-		DISPATCH_PURE(1, ip + 1);
-	if (res != 0)
-		DISPATCH_FUSED(3, base + ip->imm32, ip + 1);
-	DISPATCH_FUSED(2, ip + 2, ip + 1);
-}
-
 op_ldi_ldi: {
 	data[ip->d] = ip->r;
 	if (unlikely(rem <= 1))
 		DISPATCH_PURE(1, ip + 1);
-	uint16_t p2 = (uint16_t)ip->imm;
+	uint16_t p2 = ip->imm;
 	data[p2 & 0xff] = (uint8_t)(p2 >> 8);
 	DISPATCH_FUSED(2, ip + 2, ip + 1);
 }
@@ -2225,20 +1719,12 @@ op_sub_sbc: {
 		_avr_flags_sub_zns(avr, res1, vd1, vr1);
 		DISPATCH_PURE(1, ip + 1);
 	}
-	uint16_t p2 = (uint16_t)ip->imm;
+	uint16_t p2 = ip->imm;
 	uint8_t d2 = p2 & 0xff, r2 = p2 >> 8;
 	uint8_t vd2 = data[d2], vr2 = data[r2];
 	uint8_t res2 = vd2 - vr2 - (vd1 < vr1);
 	data[d2] = res2;
-	sreg[S_Z] = (res1 == 0) & (res2 == 0);
-	uint8_t x = vd2 ^ vr2;
-	uint8_t n = res2 >> 7;
-	uint8_t v = ((x & (vd2 ^ res2)) >> 7) & 1;
-	sreg[S_C] = (((~vd2 & vr2) | (~x & res2)) >> 7) & 1;
-	sreg[S_N] = n;
-	sreg[S_V] = v;
-	sreg[S_S] = n ^ v;
-	sreg[S_H] = ((x ^ res2) >> 4) & 1;
+	_avr_flags_sub_pair(avr, res1, res2, vd2, vr2);
 	DISPATCH_FUSED(2, ip + 2, ip + 1);
 }
 
@@ -2249,37 +1735,33 @@ op_cp_cpc: {
 		_avr_flags_sub_zns(avr, res1, vd1, vr1);
 		DISPATCH_PURE(1, ip + 1);
 	}
-	uint16_t p2 = (uint16_t)ip->imm;
+	uint16_t p2 = ip->imm;
 	uint8_t vd2 = data[p2 & 0xff], vr2 = data[p2 >> 8];
 	uint8_t res2 = vd2 - vr2 - (vd1 < vr1);
-	sreg[S_Z] = (res1 == 0) & (res2 == 0);
-	uint8_t x = vd2 ^ vr2;
-	uint8_t n = res2 >> 7;
-	uint8_t v = ((x & (vd2 ^ res2)) >> 7) & 1;
-	sreg[S_C] = (((~vd2 & vr2) | (~x & res2)) >> 7) & 1;
-	sreg[S_N] = n;
-	sreg[S_V] = v;
-	sreg[S_S] = n ^ v;
-	sreg[S_H] = ((x ^ res2) >> 4) & 1;
+	_avr_flags_sub_pair(avr, res1, res2, vd2, vr2);
 	DISPATCH_FUSED(2, ip + 2, ip + 1);
 }
 
 op_invalid:
 	SYNC_BEFORE_CALL();
 	_avr_invalid_opcode(avr);
-	avr->cycle += 1;
-	return avr->pc;
+	DISPATCH_AFTER_CALL(1, avr->pc);
 
 op_oob:
 	avr->pc = (uint32_t)(ip - base) << 1;
-	avr->cycle = (avr_cycle_count_t)((int64_t)end_cycle - rem);
+	avr->cycle = end_cycle - (avr_cycle_count_t)rem;
 	crash(avr);
 	return 0;
 
+#undef FAST_RAM_READ_OK
+#undef FAST_RAM_WRITE_OK
+#undef FAST_SP_PUSH2_OK
 #undef DISPATCH_PURE
 #undef DISPATCH_FUSED
+#undef DISPATCH_FUSED_BR
+#undef DISPATCH_SKIP_RJMP_NOT_TAKEN
 #undef SYNC_BEFORE_CALL
 #undef DISPATCH_AFTER_CALL
 }
 
-#endif /* SIMAVR_CORE_THREADED && !CONFIG_SIMAVR_TRACE && __GNUC__ */
+#endif /* SIMAVR_USE_THREADED_CORE */

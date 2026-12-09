@@ -34,6 +34,7 @@
 
 #include "sim_elf.h"
 #include "sim_hex.h"
+#include "sim_core.h"
 
 #ifdef HAVE_LIBELF
 #include <libelf.h>
@@ -257,6 +258,7 @@ avr_load_firmware(
 		switch (chunk->type) {
 		case FLASH:
 			do_chunk(chunk, avr->flash, avr->flashend + 1, &avr->codeend);
+			avr_core_invalidate_decode_cache(avr);
 			break;
 		case DATA:
 			do_chunk(chunk, avr->data + avr->ioend, avr->ramend + 1 - avr->ioend,

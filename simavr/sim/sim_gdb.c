@@ -478,6 +478,7 @@ handle_v(avr_t * avr, avr_gdb_t * g, char * cmd, int length)
 			if (addr + len > avr->flashend)
 				len = avr->flashend - addr;
 			memset(src, 0xff, len);
+			avr_core_invalidate_decode_cache(avr);
 			DBG(printf("FlashErase: %x,%x\n", addr, len);) //Remove
 		} else {
 			err = 1;
@@ -509,6 +510,7 @@ handle_v(avr_t * avr, avr_gdb_t * g, char * cmd, int length)
 				}
 				DBG(printf("FlashWrite %x, %ld bytes\n", addr,
 						   (src - avr->flash) - addr);)
+				avr_core_invalidate_decode_cache(avr);
 				addr = src - avr->flash; // Address of end.
 				if (addr > avr->codeend) // Checked by sim_core.c
 					avr->codeend = addr;

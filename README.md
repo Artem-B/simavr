@@ -39,9 +39,21 @@ Otherwise, `make` is enough to just start using __bin/simavr__. To install the _
   * `trace`: `-O2 -g -DCONFIG_SIMAVR_TRACE=1`
   * `debug`: `-O0 -g -DCONFIG_SIMAVR_TRACE=1`
 * `SIMAVR_TRACE=1` enables `CONFIG_SIMAVR_TRACE=1` in any `BUILD_MODE` (e.g., `make BUILD_MODE=fast SIMAVR_TRACE=1`). Note: upstream `test_atmega328p_ivsel` currently hangs when `CONFIG_SIMAVR_TRACE=1` is enabled.
-* `SIMAVR_CORE` selects the execution engine (`orig` by default; `threaded` requires `sim_core_fast.c` and `sljit` requires both `sim_core_fast.c` and `sim_core_sljit.c`, neither of which is present in this tree yet).
+* `SIMAVR_CORE` selects the execution engine (`orig` by default; `threaded` enables the pre-decoded direct-threaded interpreter in `sim_core_fast.c`; `sljit` requires `sim_core_sljit.c`, not yet present in this tree).
 * Clang 22+ `-Werror` compatibility: `-Wno-gcc-install-dir-libstdcxx` is probed with `-Werror=unknown-warning-option` so older Clang and GCC builds remain unaffected.
 * Run `make clean` (with the same `CC` if overriding the compiler) when switching `BUILD_MODE`, `SIMAVR_CORE`, or `SIMAVR_TRACE`.
+
+Optional Direct-Threaded Core
+-----------------------------
+By default (`SIMAVR_CORE=orig`), _simavr_ builds the upstream switch-based interpreter in `simavr/sim/sim_core.c`. On GCC and Clang, you can opt in to a faster pre-decoded direct-threaded interpreter (`simavr/sim/sim_core_fast.c`):
+
+    make SIMAVR_CORE=threaded
+
+Key characteristics compared to stock `SIMAVR_CORE=orig`:
+* **Pre-decoded dispatch & macro-op fusion**: Lazily decodes flash into a flat computed-goto table and fuses common adjacent 16-bit instruction pairs (compare/decrement/mask + branch, 16-bit `ADD+ADC`/`SUB+SBC`/`SUBI+SBCI`/`CP+CPC`, `LDI+LDI`, `LDI+EOR`, `LSR+ROR`, `PUSH`/`POP` pairs, and skip+`RJMP` loops) while keeping each second word decodable standalone for branch targets and cycle-limit boundaries.
+* **Fast-path memory & stack access**: Inlines unhooked SRAM and stack operations and falls back to the standard IO/watchpoint/IRQ paths whenever callbacks, GDB, or tracepoints are active.
+* **Compatibility**: Bit-exact and cycle-exact with `SIMAVR_CORE=orig` across single-step (`run_cycle_limit = 1`) and batched execution (`run_cycle_limit > 1`). The decode cache is automatically invalidated on `avr_reset()`, `avr_loadcode()`, `avr_load_firmware()`, SPM flash erase/write, and GDB flash writes; callers that mutate `avr->flash` directly after execution begins should call `avr_core_invalidate_decode_cache(avr)`. Builds with `BUILD_MODE=trace` or `BUILD_MODE=debug` (where `CONFIG_SIMAVR_TRACE` is enabled) automatically fall back to `sim_core.c`.
+* **Performance**: Removes per-instruction bit-field decoding and improves indirect-branch prediction (`BUILD_MODE=release` `-O2`, Clang 22, Ryzen 9 5900X, `run_cycle_limit=10000`, median of 3 runs): `cpu_stress` 592.2 Mcyc/s (**3.43x** vs. [`13d4ed32`][13d4ed32] 172.4, **2.25x** vs. optimized `orig` 262.7), `alu_m328p` 555.3 Mcyc/s (**3.19x** vs. [`13d4ed32`][13d4ed32]), `alu_m128` 380.9 Mcyc/s (**2.14x** vs. [`13d4ed32`][13d4ed32]), and timer/I/O `io_timer` 315.5 Mcyc/s (**2.40x** vs. [`13d4ed32`][13d4ed32] 131.5, **1.75x** vs. optimized `orig` 180.4).
 
 Supported IOs
 --------------

@@ -199,7 +199,7 @@ _avr_flash_read16le(
 #endif
 }
 
-#if !defined(SIMAVR_CORE_THREADED) || CONFIG_SIMAVR_TRACE || !defined(__GNUC__)
+#if !SIMAVR_USE_THREADED_CORE
 static inline avr_flashaddr_t
 _avr_flash_wrap(
 	avr_t * avr,
@@ -345,7 +345,7 @@ _avr_set_r16le(
 	_avr_set_r(avr, r + 1, v >> 8);
 }
 
-#if !defined(SIMAVR_CORE_THREADED) || CONFIG_SIMAVR_TRACE || !defined(__GNUC__)
+#if !SIMAVR_USE_THREADED_CORE
 static inline void
 _avr_set_r16le_hl(
 	avr_t * avr,
@@ -450,7 +450,7 @@ static inline uint8_t _avr_get_ram(avr_t * avr, uint16_t addr)
 	return _avr_get_ram_slow(avr, addr);
 }
 
-#if !defined(SIMAVR_CORE_THREADED) || CONFIG_SIMAVR_TRACE || !defined(__GNUC__)
+#if !SIMAVR_USE_THREADED_CORE
 /*
  * Stack push accessors.
  */
@@ -699,7 +699,12 @@ void avr_dump_state(avr_t * avr)
  *
 \****************************************************************************/
 
-#if !defined(SIMAVR_CORE_THREADED) || CONFIG_SIMAVR_TRACE || !defined(__GNUC__)
+#if !SIMAVR_USE_THREADED_CORE
+
+void avr_core_invalidate_decode_cache(avr_t * avr)
+{
+	(void)avr;
+}
 
 static  void
 _avr_flags_zns (struct avr_t * avr, uint8_t res)
@@ -1725,4 +1730,4 @@ run_one_again:
 	return new_pc;
 }
 
-#endif /* !SIMAVR_CORE_THREADED || CONFIG_SIMAVR_TRACE || !__GNUC__ */
+#endif /* !SIMAVR_USE_THREADED_CORE */

@@ -44,12 +44,28 @@ extern struct text_colors simavr_font;
 avr_flashaddr_t avr_run_one(avr_t * avr);
 
 /*
- * Invalidate cached decoded flash instructions (call after flash writes).
+ * Compile-time selector for the optional direct-threaded interpreter core.
  */
 #if defined(SIMAVR_CORE_THREADED) && !CONFIG_SIMAVR_TRACE && defined(__GNUC__)
-void avr_core_invalidate_decode_cache(avr_t * avr);
+#define SIMAVR_USE_THREADED_CORE 1
 #else
-static inline void avr_core_invalidate_decode_cache(avr_t * avr) { (void)avr; }
+#define SIMAVR_USE_THREADED_CORE 0
+#endif
+
+/*
+ * Invalidate cached decoded flash instructions (call after flash writes).
+ * Always exported as a library symbol so callers compiled without
+ * SIMAVR_CORE_THREADED still invalidate a threaded libsimavr safely.
+ */
+void avr_core_invalidate_decode_cache(avr_t * avr);
+
+#if SIMAVR_USE_THREADED_CORE
+void _avr_set_io_slow(avr_t * avr, uint16_t r, uint8_t v);
+uint8_t _avr_get_ram_slow(avr_t * avr, uint16_t addr);
+void _avr_set_ram_slow(avr_t * avr, uint16_t addr, uint8_t v);
+void _avr_invalid_opcode(avr_t * avr);
+avr_flashaddr_t _avr_pop_addr(avr_t * avr);
+void crash(avr_t * avr);
 #endif
 
 /*

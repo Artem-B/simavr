@@ -430,6 +430,8 @@ typedef struct avr_t {
 	struct avr_io_t *	watchdog;
 	avr_regbit_t		selfprgen;
 	void *				decode_cache;		// optional pre-decoded flash cache (sim_core_fast)
+	void *				jit_state;			// optional JIT state (sim_core_sljit)
+	avr_cycle_count_t	jit_end_cycle;		// cycle deadline during active JIT execution
 } avr_t;
 
 

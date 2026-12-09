@@ -39,7 +39,7 @@ Otherwise, `make` is enough to just start using __bin/simavr__. To install the _
   * `trace`: `-O2 -g -DCONFIG_SIMAVR_TRACE=1`
   * `debug`: `-O0 -g -DCONFIG_SIMAVR_TRACE=1`
 * `SIMAVR_TRACE=1` enables `CONFIG_SIMAVR_TRACE=1` in any `BUILD_MODE` (e.g., `make BUILD_MODE=fast SIMAVR_TRACE=1`). Note: upstream `test_atmega328p_ivsel` currently hangs when `CONFIG_SIMAVR_TRACE=1` is enabled.
-* `SIMAVR_CORE` selects the execution engine (`orig` by default; `threaded` enables the pre-decoded direct-threaded interpreter in `sim_core_fast.c`; `sljit` requires `sim_core_sljit.c`, not yet present in this tree).
+* `SIMAVR_CORE` selects the execution engine (`orig` by default; `threaded` enables the pre-decoded direct-threaded interpreter in `sim_core_fast.c`; `sljit` enables the portable SLJIT JIT backend in `sim_core_sljit.c` with `threaded` fallback).
 * Clang 22+ `-Werror` compatibility: `-Wno-gcc-install-dir-libstdcxx` is probed with `-Werror=unknown-warning-option` so older Clang and GCC builds remain unaffected.
 * Run `make clean` (with the same `CC` if overriding the compiler) when switching `BUILD_MODE`, `SIMAVR_CORE`, or `SIMAVR_TRACE`.
 
@@ -54,6 +54,31 @@ Key characteristics compared to stock `SIMAVR_CORE=orig`:
 * **Fast-path memory & stack access**: Inlines unhooked SRAM and stack operations and falls back to the standard IO/watchpoint/IRQ paths whenever callbacks, GDB, or tracepoints are active.
 * **Compatibility**: Bit-exact and cycle-exact with `SIMAVR_CORE=orig` across single-step (`run_cycle_limit = 1`) and batched execution (`run_cycle_limit > 1`). The decode cache is automatically invalidated on `avr_reset()`, `avr_loadcode()`, `avr_load_firmware()`, SPM flash erase/write, and GDB flash writes; callers that mutate `avr->flash` directly after execution begins should call `avr_core_invalidate_decode_cache(avr)`. Builds with `BUILD_MODE=trace` or `BUILD_MODE=debug` (where `CONFIG_SIMAVR_TRACE` is enabled) automatically fall back to `sim_core.c`.
 * **Performance**: Removes per-instruction bit-field decoding and improves indirect-branch prediction (`BUILD_MODE=release` `-O2`, Clang 22, Ryzen 9 5900X, `run_cycle_limit=10000`, median of 3 runs): `cpu_stress` 592.2 Mcyc/s (**3.43x** vs. [`13d4ed32`][13d4ed32] 172.4, **2.25x** vs. optimized `orig` 262.7), `alu_m328p` 555.3 Mcyc/s (**3.19x** vs. [`13d4ed32`][13d4ed32]), `alu_m128` 380.9 Mcyc/s (**2.14x** vs. [`13d4ed32`][13d4ed32]), and timer/I/O `io_timer` 315.5 Mcyc/s (**2.40x** vs. [`13d4ed32`][13d4ed32] 131.5, **1.75x** vs. optimized `orig` 180.4).
+
+### Optional SLJIT JIT Core (`SIMAVR_CORE=sljit`)
+
+For higher simulation throughput in non-trace builds (`BUILD_MODE=release` or `fast`, `CONFIG_SIMAVR_TRACE=0`), `simavr` includes an optional portable basic-block / superblock micro-JIT (`simavr/sim/sim_core_sljit.c`) built on [SLJIT](https://github.com/zherczeg/sljit). SLJIT is not required, compiled, or linked when using the default `orig` or `threaded` cores.
+
+Initialize the optional submodule once, then clean and build with `SIMAVR_CORE=sljit` (`make clean` is needed when switching `SIMAVR_CORE` in an already-built tree):
+
+```sh
+git submodule update --init third_party/sljit
+make clean
+make SIMAVR_CORE=sljit BUILD_MODE=release
+```
+
+Alternatively, point at an existing SLJIT checkout without initializing the submodule:
+
+```sh
+make clean
+make SIMAVR_CORE=sljit BUILD_MODE=release SLJIT_DIR=/path/to/sljit_src
+```
+
+Key properties:
+* **Run-cycle slice requirement**: `avr->run_cycle_limit` defaults to `1` in `simavr`, and the JIT only enters when the remaining cycle budget exceeds 2 cycles (`rem > 2`). Embedding hosts must raise `avr->run_cycle_limit` (for example to `10000`) for JIT execution to engage; at the default limit of `1`, execution stays in the interpreter.
+* **Portability**: Uses portable SLJIT LIR (no hand-written host assembly); verified on x86-64 and x86-32 (other SLJIT targets such as ARM64, RISC-V, PPC, MIPS, LoongArch, s390x, and ARM32 are supported by SLJIT LIR but untested in CI).
+* **Automatic fallback & cache invalidation**: Transparently falls back to the interpreter for trace/debug builds (`CONFIG_SIMAVR_TRACE=1`), GDB sessions, SRAM tracepoints, `SPM`/self-programming, unsupported/side-effecting opcodes (`RETI`, `SLEEP`, `ELPM`, etc.), or hosts that disallow executable `mmap`. Compiled code is automatically invalidated on flash writes (`SPM`), reset, GDB watchpoints, and dynamic I/O hook/IRQ registration.
+* **Performance vs. [`13d4ed32`][13d4ed32]**: Preserves bit-exact and cycle-exact equivalence with `orig`/`threaded` (`BUILD_MODE=release` `-O2`, Clang 22, Ryzen 9 5900X, `run_cycle_limit=10000`, median of 3 runs): `cpu_stress` 972.1 Mcyc/s (**5.64x** vs. [`13d4ed32`][13d4ed32] 172.4, **3.70x** vs. optimized `orig` 262.7, **1.64x** vs. `threaded` 592.2), `alu_m328p` 809.4 Mcyc/s (**4.65x** vs. [`13d4ed32`][13d4ed32]), `alu_m128` 483.2 Mcyc/s (**2.71x** vs. [`13d4ed32`][13d4ed32]), and timer/I/O `io_timer` 447.6 Mcyc/s (**3.40x** vs. [`13d4ed32`][13d4ed32] 131.5, **1.42x** vs. `threaded` 315.5); `BUILD_MODE=fast` (`-O3`) measures 945.1 / 789.4 / 473.9 Mcyc/s on `cpu_stress` / `alu_m328p` / `alu_m128`.
 
 Supported IOs
 --------------

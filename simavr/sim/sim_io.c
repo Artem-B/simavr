@@ -26,6 +26,7 @@
 #include <ctype.h>
 #include <stdint.h>
 #include "sim_io.h"
+#include "sim_jit.h"
 
 int
 avr_ioctl(
@@ -82,6 +83,7 @@ avr_register_io_read(
 	}
 	avr->io[a].r.param = param;
 	avr->io[a].r.c = readp;
+	avr_jit_invalidate(avr);
 }
 
 static void
@@ -154,6 +156,7 @@ avr_register_io_write(
 
 	avr->io[a].w.param = param;
 	avr->io[a].w.c = writep;
+	avr_jit_invalidate(avr);
 }
 
 void
@@ -184,6 +187,7 @@ avr_register_io_bit_write(
 	}
 	avr->bit_io[a].c = writep;
 	avr->bit_io[a].param = param;
+	avr_jit_invalidate(avr);
 }
 
 /* Register for single-bit write in a shared register. */
@@ -235,6 +239,7 @@ avr_register_single_io_bit_write(
 	}
 	list[bit].c = writep;
 	list[bit].param = param;
+	avr_jit_invalidate(avr);
 }
 
 avr_irq_t *
@@ -283,6 +288,7 @@ avr_iomem_getirq(
 		// mark the pin ones as filtered, so they only are raised when changing
 		for (int i = 0; i < 8; i++)
 			avr->io[a].irq[i].flags |= IRQ_FLAG_FILTERED;
+		avr_jit_invalidate(avr);
 	}
 	// if given a name, replace the default one...
 	if (name) {

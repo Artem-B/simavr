@@ -30,6 +30,7 @@
 #include <string.h>
 #include "sim_avr.h"
 #include "sim_core.h"
+#include "sim_jit.h"
 #include "sim_gdb.h"
 #include "avr_flash.h"
 #include "avr_watchdog.h"
@@ -190,6 +191,7 @@ avr_core_invalidate_decode_cache(avr_t * avr)
 		free(avr->decode_cache);
 		avr->decode_cache = NULL;
 	}
+	avr_jit_invalidate(avr);
 }
 
 #define SIMAVR_OP_LIST(X) \
@@ -715,9 +717,35 @@ avr_run_one(avr_t * avr)
 	end_cycle = _new_cyc + (avr_cycle_count_t)rem; \
 	uint32_t _nw = _npc >> 1; \
 	ip = base + (_nw < flash_words ? _nw : flash_words); \
-	goto *ip->handler; \
+	goto jit_reenter; \
 } while (0)
 
+jit_reenter:
+#if SIMAVR_HAVE_JIT
+	if (likely(!has_gdb && !has_sram_tp && rem > 2)) {
+		uint32_t _jw = (uint32_t)(ip - base);
+		if (likely(_jw < flash_words) && avr_jit_should_try(avr, _jw)) {
+			int64_t _jrem = rem;
+			avr->jit_end_cycle = end_cycle;
+			_jw = avr_jit_run(avr, _jw, &_jrem);
+			rem = _jrem;
+			end_cycle = avr->jit_end_cycle;
+			if (unlikely(_jw >= flash_words)) {
+				avr->pc = _jw << 1;
+				avr->cycle = end_cycle - (avr_cycle_count_t)rem;
+				crash(avr);
+				return 0;
+			}
+			if (unlikely(rem <= 0 || avr->state != cpu_Running ||
+						 avr->interrupt_state != 0 || avr->decode_cache != base)) {
+				avr->pc = _jw << 1;
+				avr->cycle = end_cycle - (avr_cycle_count_t)rem;
+				return avr->pc;
+			}
+			ip = base + _jw;
+		}
+	}
+#endif
 	goto *ip->handler;
 
 op_nop:

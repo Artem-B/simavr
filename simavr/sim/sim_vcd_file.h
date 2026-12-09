@@ -58,7 +58,6 @@ typedef struct avr_vcd_signal_t {
 	char 			alias[8];		// VCD alias
 	uint8_t			size;			// in bits
 	char 			name[32];		// full human name
-	avr_irq_t *		source_irq;		// source IRQ connected while recording
 } avr_vcd_signal_t, *avr_vcd_signal_p;
 
 typedef struct avr_vcd_log_t {
@@ -92,6 +91,9 @@ typedef struct avr_vcd_t {
 	uint64_t 		vcd_to_ns;	// for input unit mapping
 
 	avr_vcd_fifo_t	log;
+
+	avr_irq_t *		source_irq[AVR_VCD_MAX_SIGNALS];
+	uint8_t			signals_connected;
 } avr_vcd_t;
 
 // initializes a new VCD trace file, and returns zero if all is well
@@ -110,7 +112,8 @@ void
 avr_vcd_close(
 		avr_vcd_t * vcd );
 
-// Add a trace signal to the vcd file. Must be called before avr_vcd_start()
+// Add a trace signal to the vcd file. Must be called before avr_vcd_start().
+// signal_irq must remain valid until avr_vcd_stop() / avr_vcd_close().
 int
 avr_vcd_add_signal(
 		avr_vcd_t * vcd,

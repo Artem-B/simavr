@@ -64,7 +64,7 @@ avr_cycle_timer_reset(
 	avr->run_cycle_limit = 1;
 }
 
-static inline avr_cycle_count_t
+static avr_cycle_count_t
 avr_cycle_timer_return_sleep_run_cycles_limited(
 	avr_t *avr,
 	avr_cycle_count_t sleep_cycle_count)
@@ -79,7 +79,7 @@ avr_cycle_timer_return_sleep_run_cycles_limited(
 	return(sleep_cycle_count);
 }
 
-static inline void
+static void
 avr_cycle_timer_reset_sleep_run_cycles_limited(
 	avr_t *avr)
 {
@@ -112,31 +112,25 @@ avr_cycle_timer_insert_slot(
 	INSERT(pool->timer, last, t);
 }
 
-// no sanity checks checking here, on purpose
-static void
-avr_cycle_timer_insert(
-		avr_t * avr,
-		avr_cycle_count_t when,
+static avr_cycle_timer_slot_p
+avr_cycle_timer_detach(
+		avr_cycle_timer_pool_t * pool,
 		avr_cycle_timer_t timer,
-		void * param)
+		void * param,
+		int * was_head)
 {
-	avr_cycle_timer_pool_t * pool = &avr->cycle_timers;
-
-	when += avr->cycle;
-
-	avr_cycle_timer_slot_p t = pool->timer_free;
-
-	if (unlikely(!t)) {
-		AVR_LOG(avr, LOG_ERROR, "CYCLE: %s: ran out of timers (%d)!\n", __func__, MAX_CYCLE_TIMERS);
-		return;
+	avr_cycle_timer_slot_p t = pool->timer, last = NULL;
+	while (t) {
+		if (t->timer == timer && t->param == param) {
+			DETACH(pool->timer, last, t);
+			if (was_head)
+				*was_head = (last == NULL);
+			return t;
+		}
+		last = t;
+		t = t->next;
 	}
-	// detach head
-	pool->timer_free = t->next;
-	t->next = NULL;
-	t->timer = timer;
-	t->param = param;
-
-	avr_cycle_timer_insert_slot(pool, t, when);
+	return NULL;
 }
 
 void
@@ -149,15 +143,7 @@ avr_cycle_timer_register(
 	avr_cycle_timer_pool_t * pool = &avr->cycle_timers;
 
 	// Detach existing slot if already scheduled so we can reuse it directly
-	avr_cycle_timer_slot_p t = pool->timer, last = NULL;
-	while (t) {
-		if (t->timer == timer && t->param == param) {
-			DETACH(pool->timer, last, t);
-			break;
-		}
-		last = t;
-		t = t->next;
-	}
+	avr_cycle_timer_slot_p t = avr_cycle_timer_detach(pool, timer, param, NULL);
 	if (!t) {
 		t = pool->timer_free;
 		if (unlikely(!t)) {
@@ -168,7 +154,6 @@ avr_cycle_timer_register(
 		t->timer = timer;
 		t->param = param;
 	}
-	t->next = NULL;
 	avr_cycle_timer_insert_slot(pool, t, avr->cycle + when);
 	avr_cycle_timer_reset_sleep_run_cycles_limited(avr);
 }
@@ -190,19 +175,13 @@ avr_cycle_timer_cancel(
 		void * param)
 {
 	avr_cycle_timer_pool_t * pool = &avr->cycle_timers;
+	int was_head = 0;
 
-	// find its place in the list
-	avr_cycle_timer_slot_p t = pool->timer, last = NULL;
-	while (t) {
-		if (t->timer == timer && t->param == param) {
-			DETACH(pool->timer, last, t);
-			QUEUE(pool->timer_free, t);
-			if (!last)
-				avr_cycle_timer_reset_sleep_run_cycles_limited(avr);
-			return;
-		}
-		last = t;
-		t = t->next;
+	avr_cycle_timer_slot_p t = avr_cycle_timer_detach(pool, timer, param, &was_head);
+	if (t) {
+		QUEUE(pool->timer_free, t);
+		if (was_head)
+			avr_cycle_timer_reset_sleep_run_cycles_limited(avr);
 	}
 }
 
@@ -265,10 +244,10 @@ avr_cycle_timer_process(
 		} while (when && when <= avr->cycle);
 		
 		if (when) // reschedule then
-			avr_cycle_timer_insert(avr, when - avr->cycle, t->timer, t->param);
-		
-		// requeue this one into the free ones
-		QUEUE(pool->timer_free, t);
+			avr_cycle_timer_insert_slot(pool, t, when);
+		else
+			// requeue this one into the free ones
+			QUEUE(pool->timer_free, t);
 	} while (pool->timer);
 
 	// original behavior was to return 1000 cycles when no timers were present...

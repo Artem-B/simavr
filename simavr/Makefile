@@ -25,6 +25,7 @@ SIMAVR_REVISION	= 2
 target	= run_avr
 
 CFLAGS	+= -Werror
+CPPFLAGS += -DSIMAVR_INTERNAL
 # Tracing is off by default; enable with BUILD_MODE=trace, BUILD_MODE=debug, or SIMAVR_TRACE=1.
 
 all:

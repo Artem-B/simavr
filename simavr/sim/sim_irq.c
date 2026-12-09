@@ -22,7 +22,9 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
-#define SIM_IRQ_IMPL
+#ifndef SIMAVR_INTERNAL
+#define SIMAVR_INTERNAL
+#endif
 #include "sim_avr.h"
 
 // internal structure for a hook, never seen by the notify procs
@@ -213,32 +215,18 @@ _avr_raise_irq_float_hooks(
 		avr_irq_hook_t * next = hook->next;
 			// prevents reentrance / endless calling loops
 		if (hook->busy == 0) {
-			hook->busy = 1;
+			hook->busy++;
 			if (hook->notify) {
 				hook->notify(irq, output, hook->param);
 				if (irq->flags & IRQ_FLAG_NTF_STOP) {
 					irq->flags &= ~IRQ_FLAG_NTF_STOP;
-					hook->busy = 0;
-					return; // Stop immediately, leaving irq->value untouched
+					hook->busy--;
+					return; //Stop immediately, leaving irq->value untouched
 				}
 			} else if (hook->chain) {
-				avr_irq_t * c = hook->chain;
-				uint8_t cf = c->flags;
-				if (!(cf & IRQ_FLAG_STRONG)) {
-					uint32_t co = (cf & IRQ_FLAG_NOT) ? !output : output;
-					if (!(c->value == co && (cf & IRQ_FLAG_FILTERED) && !(cf & IRQ_FLAG_INIT))) {
-						cf &= ~(IRQ_FLAG_INIT | IRQ_FLAG_FLOATING);
-						if (floating)
-							cf |= IRQ_FLAG_FLOATING;
-						c->flags = cf;
-						if (c->hook)
-							_avr_raise_irq_float_hooks(c, co, floating);
-						else
-							c->value = co;
-					}
-				}
+				avr_raise_irq_float(hook->chain, output, floating);
 			}
-			hook->busy = 0;
+			hook->busy--;
 		}
 		hook = next;
 	}
@@ -249,35 +237,20 @@ _avr_raise_irq_float_hooks(
 }
 
 void
-avr_raise_irq_float(
+(avr_raise_irq_float)(
 		avr_irq_t * irq,
 		uint32_t value,
 		int floating)
 {
-	if (!irq)
-		return;
-	if (irq->flags & IRQ_FLAG_STRONG)
-		return;
-	uint32_t output = (irq->flags & IRQ_FLAG_NOT) ? !value : value;
-	// if value is the same but it's the first time, raise it anyway
-	if (irq->value == output &&
-			(irq->flags & IRQ_FLAG_FILTERED) && !(irq->flags & IRQ_FLAG_INIT))
-		return;
-	irq->flags &= ~(IRQ_FLAG_INIT | IRQ_FLAG_FLOATING);
-	if (floating)
-		irq->flags |= IRQ_FLAG_FLOATING;
-	if (irq->hook)
-		_avr_raise_irq_float_hooks(irq, output, floating);
-	else
-		irq->value = output;
+	_avr_raise_irq_float_inline(irq, value, floating);
 }
 
 void
-avr_raise_irq(
+(avr_raise_irq)(
 		avr_irq_t * irq,
 		uint32_t value)
 {
-	avr_raise_irq_float(irq, value, !!(irq->flags & IRQ_FLAG_FLOATING));
+	_avr_raise_irq_inline(irq, value);
 }
 
 void

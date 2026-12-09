@@ -32,7 +32,6 @@ avr_progen_clear(
 {
 	avr_flash_t * p = (avr_flash_t *)param;
 	avr_regbit_clear(p->io.avr, p->selfprgen);
-	p->io.avr->selfprgen_active = 0;
 	AVR_LOG(avr, LOG_WARNING, "FLASH: avr_progen_clear - SPM not received, clearing PRGEN bit\n");
 	return 0;
 }
@@ -51,12 +50,8 @@ avr_flash_write(
 
 	// printf("** %s %02x\n", __func__, v);
 
-	if (avr_regbit_get(avr, p->selfprgen)) {
-		avr->selfprgen_active = 1;
+	if (avr_regbit_get(avr, p->selfprgen))
 		avr_cycle_timer_register(avr, 4, avr_progen_clear, p); // 4 cycles is very little!
-	} else {
-		avr->selfprgen_active = 0;
-	}
 }
 
 static void
@@ -163,7 +158,6 @@ avr_flash_ioctl(
 			return -1;
 	}
 	avr_regbit_clear(avr, p->selfprgen);
-	avr->selfprgen_active = 0;
 	return res;
 }
 
@@ -173,7 +167,6 @@ avr_flash_reset(
 {
 	avr_flash_t * p = (avr_flash_t *) port;
 
-	p->io.avr->selfprgen_active = 0;
 	avr_flash_clear_temppage(p);
 }
 
@@ -215,4 +208,5 @@ avr_flash_init(
 	avr_register_vector(avr, &p->flash);
 
 	avr_register_io_write(avr, p->r_spm, avr_flash_write, p);
+	avr->selfprgen = p->selfprgen;
 }

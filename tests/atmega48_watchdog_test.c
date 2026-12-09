@@ -62,6 +62,7 @@ int main()
 		if (MCUSR & (1 << PORF)) {
 			printf("Watchdog reset MCU.\n");
 			MCUSR &= ~(1 << PORF);	// Clear Power-on reset flag.
+			wdt_reset();			// Exercise WDR after WDRF reset.
 			sei();					// Prevent exit.
 			sleep_cpu();			// Get kicked again.
 		} else {

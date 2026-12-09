@@ -172,13 +172,11 @@ avr_clear_sticky_interrupt(
 	if (vector->pending) {
 		vector->pending = 0;
 		avr_raise_irq(vector->irq + AVR_INT_IRQ_PENDING, 0);
-		if (unlikely(avr->interrupts.irq[AVR_INT_IRQ_PENDING].hook)) {
-			int has_p = avr_has_pending_interrupts(avr);
-			avr_raise_irq_float(avr->interrupts.irq + AVR_INT_IRQ_PENDING,
-					has_p ? avr_int_pending_read_at(
-							&avr->interrupts.pending, 0)->vector : 0,
-					has_p);
-		}
+		int has_p = !avr_int_pending_isempty(&avr->interrupts.pending);
+		avr_raise_irq_float(avr->interrupts.irq + AVR_INT_IRQ_PENDING,
+				has_p ? avr_int_pending_read_at(
+						&avr->interrupts.pending, 0)->vector : 0,
+				has_p);
 	}
 	if (vector->raised.reg)
 		avr_regbit_clear(avr, vector->raised);
@@ -230,7 +228,7 @@ void
 avr_service_interrupts(
 		avr_t * avr)
 {
-	int cnt, min, mini;
+	int cnt, mini;
 
 	if (!avr->sreg[S_I] || !avr->interrupt_state)
 		return;
@@ -247,15 +245,10 @@ avr_service_interrupts(
 another:
 	// how many are pending...
 	cnt = avr_int_pending_get_read_size(&table->pending);
-	avr_int_vector_t * vector;
-	if (likely(cnt == 1)) {
-		vector = avr_int_pending_read_at(&table->pending, 0);
-		if (!vector->raise_sticky || !vector->pending)
-			(void)avr_int_pending_read(&table->pending);
-	} else {
-		// locate the highest priority one
-		min = 0xff;
-		mini = 0;
+	// locate the highest priority one
+	mini = 0;
+	if (unlikely(cnt > 1)) {
+		int min = 0xff;
 		for (int ii = 0; ii < cnt; ii++) {
 			avr_int_vector_t * v = avr_int_pending_read_at(&table->pending, ii);
 			if (v->vector < min) {
@@ -263,29 +256,29 @@ another:
 				mini = ii;
 			}
 		}
-		vector = avr_int_pending_read_at(&table->pending, mini);
+	}
+	avr_int_vector_t * vector = avr_int_pending_read_at(&table->pending, mini);
 
-		if (!vector->raise_sticky || !vector->pending) {
-			/* Remove the vector from the pending list.  Exclude active stickies
-			 * as only peripheral or firmware action can stop them.
-			 * It's possible that the vector being serviced is not at the front
-			 * of the fifo, because we process interrupts based on vector priority
-			 * rather than position in the fifo. In this case, manually swap
-			 * the front vector to the active position so that it can be serviced
-			 * in a following iteration.
+	if (!vector->raise_sticky || !vector->pending) {
+		/* Remove the vector from the pending list.  Exclude active stickies
+		 * as only peripheral or firmware action can stop them.
+		 * It's possible that the vector being serviced is not at the front
+		 * of the fifo, because we process interrupts based on vector priority
+		 * rather than position in the fifo. In this case, manually swap
+		 * the front vector to the active position so that it can be serviced
+		 * in a following iteration.
+		 */
+
+		avr_int_vector_p fifo_front = avr_int_pending_read(&table->pending);
+		if (unlikely(mini && fifo_front->vector != vector->vector)) {
+			uint32_t ix;
+
+			/* The read into fifo_front above has incremented pending.read,
+			 * so now mini points 1 beyond the desired destination.
 			 */
 
-			avr_int_vector_p fifo_front = avr_int_pending_read(&table->pending);
-			if (fifo_front->vector != vector->vector) {
-				uint32_t ix;
-
-				/* The read into fifo_front above has incremented pending.read,
-				 * so now mini points 1 beyond the desired destination.
-				 */
-
-				ix = (table->pending.read + mini - 1) % avr_int_pending_fifo_size;
-				table->pending.buffer[ix] = fifo_front;
-			}
+			ix = (table->pending.read + mini - 1) % avr_int_pending_fifo_size;
+			table->pending.buffer[ix] = fifo_front;
 		}
 	}
 

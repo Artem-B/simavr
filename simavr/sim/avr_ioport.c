@@ -103,12 +103,19 @@ avr_ioport_update_irqs(
 		}
 	}
 	while (active) {
+#ifdef __GNUC__
 		int i = __builtin_ctz(active);
 		active &= active - 1;
+#else
+		int i = 0;
+		while (!(active & (1 << i)))
+			i++;
+		active &= ~(1 << i);
+#endif
 		avr_raise_irq(irqs + i, (out_vals >> i) & 1);
 	}
-	uint8_t pin = (avr->data[p->r_pin] & ~ddr) | (port & ddr);
-	pin = (pin & ~pull_mask) | pull_val;
+	uint8_t pin = (avr->data[p->r_pin] & ~ddr) | (avr->data[p->r_port] & ddr);
+	pin = (pin & ~p->external.pull_mask) | p->external.pull_value;
 	avr_raise_irq(irqs + IOPORT_IRQ_PIN_ALL, pin);
 }
 

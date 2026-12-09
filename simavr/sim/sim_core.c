@@ -209,18 +209,11 @@ _avr_flash_wrap(
 	return pc % (avr->flashend + 1);
 }
 
-static void _call_register_irqs(avr_t * avr, uint16_t addr)
+static void _raise_register_irqs(avr_irq_t * irq, uint8_t v)
 {
-	if (addr >= 32 && addr < MAX_IOs + 32) {
-		avr_io_addr_t io = AVR_DATA_TO_IO(addr);
-
-		if (avr->io[io].irq) {
-			uint8_t v = avr->data[addr];
-			avr_raise_irq(avr->io[io].irq + AVR_IOMEM_IRQ_ALL, v);
-			for (int i = 0; i < 8; i++)
-				avr_raise_irq(avr->io[io].irq + i, (v >> i) & 1);
-		}
-	}
+	avr_raise_irq(irq + AVR_IOMEM_IRQ_ALL, v);
+	for (int i = 0; i < 8; i++)
+		avr_raise_irq(irq + i, (v >> i) & 1);
 }
 
 void _call_sram_irqs(avr_t *avr, uint16_t addr) {
@@ -278,7 +271,7 @@ void avr_core_watch_write(avr_t *avr, uint16_t addr, uint8_t v)
 	avr->data[addr] = v;
 	if (unlikely(addr >= 32 && addr < MAX_IOs + 32 &&
 				 avr->io[AVR_DATA_TO_IO(addr)].irq != NULL))
-		_call_register_irqs(avr, addr);
+		_raise_register_irqs(avr->io[AVR_DATA_TO_IO(addr)].irq, v);
 	if (unlikely(avr->sram_tracepoint_count))
 		_call_sram_irqs(avr, addr);
 }
@@ -323,11 +316,8 @@ static void _avr_set_io_slow(avr_t * avr, uint16_t r, uint8_t v)
 		avr->io[io].w.c(avr, r, v, avr->io[io].w.param);
 	} else {
 		avr->data[r] = v;
-		if (unlikely(avr->io[io].irq != NULL)) {
-			avr_raise_irq(avr->io[io].irq + AVR_IOMEM_IRQ_ALL, v);
-			for (int i = 0; i < 8; i++)
-				avr_raise_irq(avr->io[io].irq + i, (v >> i) & 1);
-		}
+		if (unlikely(avr->io[io].irq != NULL))
+			_raise_register_irqs(avr->io[io].irq, v);
 	}
 	if (unlikely(avr->sram_tracepoint_count))
 		_call_sram_irqs(avr, r); // Only for io region
@@ -371,7 +361,7 @@ inline uint16_t _avr_sp_get(avr_t * avr)
 	return avr->data[R_SPL] | (avr->data[R_SPH] << 8);
 }
 
-static inline void _avr_sp_set_fast(avr_t * avr, uint16_t sp)
+inline void _avr_sp_set(avr_t * avr, uint16_t sp)
 {
 	avr_io_addr_t io = AVR_DATA_TO_IO(R_SPL);
 	if (likely(!avr->io[io].w.c && !avr->io[io].irq &&
@@ -386,11 +376,6 @@ static inline void _avr_sp_set_fast(avr_t * avr, uint16_t sp)
 	}
 }
 
-inline void _avr_sp_set(avr_t * avr, uint16_t sp)
-{
-	_avr_sp_set_fast(avr, sp);
-}
-
 /*
  * Set any address to a value; split between registers and SRAM
  */
@@ -401,7 +386,7 @@ static inline void _avr_set_ram(avr_t * avr, uint16_t addr, uint8_t v)
 			   !avr->gdb && !avr->sram_tracepoint_count)) {
 		avr->data[addr] = v;
 		if (unlikely(addr < MAX_IOs + 32 && avr->io[AVR_DATA_TO_IO(addr)].irq))
-			_call_register_irqs(avr, addr);
+			_raise_register_irqs(avr->io[AVR_DATA_TO_IO(addr)].irq, v);
 		return;
 	}
 #endif
@@ -449,7 +434,9 @@ static uint8_t _avr_get_ram_slow(avr_t * avr, uint16_t addr)
 
 static inline uint8_t _avr_get_ram(avr_t * avr, uint16_t addr)
 {
-	if (likely(((addr > avr->ioend && addr <= avr->ramend) || addr < 32) && !avr->gdb))
+	if (likely((((addr > avr->ioend && addr <= avr->ramend) &&
+				 (addr >= MAX_IOs + 32 || !avr->io[AVR_DATA_TO_IO(addr)].r.c)) ||
+				addr < 32) && !avr->gdb))
 		return avr->data[addr];
 	return _avr_get_ram_slow(avr, addr);
 }
@@ -1165,8 +1152,8 @@ run_one_again:
 				}	break;
 				case 0x95a8: { // WDR -- Watchdog Reset -- 1001 0101 1010 1000
 					STATE("wdr\n");
-					if (likely(avr->watchdog_reset_cb))
-						avr->watchdog_reset_cb(avr, avr->watchdog_reset_param);
+					if (likely(avr->watchdog))
+						avr->watchdog->ioctl(avr->watchdog, AVR_IOCTL_WATCHDOG_RESET, 0);
 					else
 						avr_ioctl(avr, AVR_IOCTL_WATCHDOG_RESET, 0);
 				}	break;
@@ -1211,7 +1198,7 @@ run_one_again:
 					STATE("lpm %s, (Z[%04x]) \t%s\n",
 					      AVR_REGNAME(0), z, FAS(z));
 					uint8_t v = avr->flash[z];
-					if (unlikely(avr->selfprgen_active))
+					if (unlikely(avr_regbit_get(avr, avr->selfprgen)))
 						avr_ioctl(avr, AVR_IOCTL_FLASH_LPM, &v);
 					_avr_set_r(avr, 0, v);
 					cycle += 2; // 3 cycles
@@ -1229,7 +1216,7 @@ run_one_again:
 					      AVR_REGNAME(0), z >> 16,
 					      z & 0xffff, FAS(z));
 					uint8_t v = avr->flash[z];
-					if (unlikely(avr->selfprgen_active))
+					if (unlikely(avr_regbit_get(avr, avr->selfprgen)))
 						avr_ioctl(avr, AVR_IOCTL_FLASH_LPM, &v);
 					_avr_set_r(avr, 0, v);
 					cycle += 2; // 3 cycles
@@ -1253,7 +1240,7 @@ run_one_again:
 							STATE("lpm %s, (Z[%04x]%s)\t\t%s\n",
 							      AVR_REGNAME(d), z, op ? "+" : "", FAS(z));
 							uint8_t v = avr->flash[z];
-							if (unlikely(avr->selfprgen_active))
+							if (unlikely(avr_regbit_get(avr, avr->selfprgen)))
 								avr_ioctl(avr, AVR_IOCTL_FLASH_LPM, &v);
 							_avr_set_r(avr, d, v);
 							if (op) {
@@ -1277,7 +1264,7 @@ run_one_again:
 							STATE("elpm %s, (Z[%02x:%04x]%s)\t\t%s\n",
 							      AVR_REGNAME(d), z >> 16, z & 0xffff, op ? "+" : "", FAS(z));
 							uint8_t v = avr->flash[z];
-							if (unlikely(avr->selfprgen_active))
+							if (unlikely(avr_regbit_get(avr, avr->selfprgen)))
 								avr_ioctl(avr, AVR_IOCTL_FLASH_LPM, &v);
 							_avr_set_r(avr, d, v);
 							if (op) {

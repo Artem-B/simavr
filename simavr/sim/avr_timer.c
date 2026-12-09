@@ -383,25 +383,20 @@ avr_timer_cancel_all_cycle_timers(
 		avr_timer_t *timer,
 		const uint8_t clear_timers)
 {
-	uint8_t had_tov = timer->tov_cycles > 1;
-	uint8_t had_c0 = timer->comp[0].comp_cycles > 0;
-	uint8_t had_c1 = timer->comp[1].comp_cycles > 0;
-	uint8_t had_c2 = timer->comp[2].comp_cycles > 0;
+	static const avr_cycle_timer_t comp_timers[AVR_TIMER_COMP_COUNT] =
+		{ avr_timer_compa, avr_timer_compb, avr_timer_compc };
 
-	if(clear_timers) {
+	if (timer->tov_cycles > 1)
+		avr_cycle_timer_cancel(avr, avr_timer_tov, timer);
+	for (int compi = 0; compi < AVR_TIMER_COMP_COUNT; compi++)
+		if (timer->comp[compi].comp_cycles)
+			avr_cycle_timer_cancel(avr, comp_timers[compi], timer);
+
+	if (clear_timers) {
 		for (int compi = 0; compi < AVR_TIMER_COMP_COUNT; compi++)
 			timer->comp[compi].comp_cycles = 0;
 		timer->tov_cycles = 0;
 	}
-
-	if (had_tov)
-		avr_cycle_timer_cancel(avr, avr_timer_tov, timer);
-	if (had_c0)
-		avr_cycle_timer_cancel(avr, avr_timer_compa, timer);
-	if (had_c1)
-		avr_cycle_timer_cancel(avr, avr_timer_compb, timer);
-	if (had_c2)
-		avr_cycle_timer_cancel(avr, avr_timer_compc, timer);
 }
 
 static void

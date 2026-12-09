@@ -253,11 +253,6 @@ typedef struct avr_t {
 
 	struct simavr_options options;	// Simulation options.
 
-	// Fast-path watchdog reset hook (avoids io_port ioctl list walk on WDR)
-	void (*watchdog_reset_cb)(struct avr_t * avr, void * param);
-	void *				watchdog_reset_param;
-	uint8_t				selfprgen_active;	// non-zero while SPMCSR.SELFPRGEN is set
-
 	// called at init time
 	void (*init)(struct avr_t * avr);
 	// called at reset time
@@ -430,6 +425,10 @@ typedef struct avr_t {
 	// Table of register names used by gdb and tracing.
 
 	const char ** data_names;
+
+	// Fast-path hooks (avoid io_port ioctl list walks on WDR and LPM)
+	struct avr_io_t *	watchdog;
+	avr_regbit_t		selfprgen;
 } avr_t;
 
 

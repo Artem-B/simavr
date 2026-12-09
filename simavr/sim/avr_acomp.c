@@ -177,7 +177,7 @@ static void
 avr_acomp_register_mux_dependencies(
 	avr_acomp_t *p)
 {
-	if (p->mux_deps_registered)
+	if (p->mux_deps_registered && !p->io.avr->resetting)
 		return;
 	p->mux_deps_registered = 1;
 	avr_acomp_register_dependencies(p, p->pradc);
@@ -214,10 +214,8 @@ avr_acomp_reset(avr_io_t * port)
 					avr_iomem_getirq(p->io.avr, p->acme.reg, NULL, p->acme.bit),
 					avr_acomp_acme_changed,
 					p);
-		if (avr_regbit_get(p->io.avr, p->acme))
+		if (p->mux_deps_registered)
 			avr_acomp_register_mux_dependencies(p);
-	} else {
-		avr_acomp_register_mux_dependencies(p);
 	}
 }
 

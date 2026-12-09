@@ -124,13 +124,13 @@ avr_raise_irq_float(
 		uint32_t value,
 		int floating);
 
+#ifdef SIMAVR_INTERNAL
 void
 _avr_raise_irq_float_hooks(
 		avr_irq_t * irq,
 		uint32_t output,
 		int floating);
 
-#ifndef SIM_IRQ_IMPL
 static inline void
 _avr_raise_irq_float_inline(
 		avr_irq_t * irq,

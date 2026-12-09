@@ -1566,6 +1566,9 @@ static inline sljit_sw avr_jit_io_finish(avr_t * avr, avr_cycle_count_t cur,
 	avr_jit_state_t * jit = (avr_jit_state_t *)avr->jit_state;
 	if (unlikely(avr->state != cpu_Running || avr->interrupt_state != 0 ||
 				 (avr->sreg[S_I] && avr_has_pending_interrupts(avr)) ||
+#if CONFIG_SIMAVR_TRACE
+				 avr->trace ||
+#endif
 				 (jit && jit->pending_invalidate))) {
 		avr->jit_end_cycle = cur + insn_cyc;
 		if (jit)

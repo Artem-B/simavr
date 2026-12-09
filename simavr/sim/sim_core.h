@@ -46,7 +46,7 @@ avr_flashaddr_t avr_run_one(avr_t * avr);
 /*
  * Compile-time selector for the optional direct-threaded interpreter core.
  */
-#if defined(SIMAVR_CORE_THREADED) && !CONFIG_SIMAVR_TRACE && defined(__GNUC__)
+#if defined(SIMAVR_CORE_THREADED) && defined(__GNUC__)
 #define SIMAVR_USE_THREADED_CORE 1
 #else
 #define SIMAVR_USE_THREADED_CORE 0
@@ -60,6 +60,9 @@ avr_flashaddr_t avr_run_one(avr_t * avr);
 void avr_core_invalidate_decode_cache(avr_t * avr);
 
 #if SIMAVR_USE_THREADED_CORE
+#if CONFIG_SIMAVR_TRACE
+avr_flashaddr_t avr_run_one_trace(avr_t * avr);
+#endif
 void _avr_set_io_slow(avr_t * avr, uint16_t r, uint8_t v);
 uint8_t _avr_get_ram_slow(avr_t * avr, uint16_t addr);
 void _avr_set_ram_slow(avr_t * avr, uint16_t addr, uint8_t v);

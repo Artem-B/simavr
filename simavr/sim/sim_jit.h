@@ -36,7 +36,7 @@
 extern "C" {
 #endif
 
-#if defined(SIMAVR_CORE_SLJIT) && defined(SIMAVR_CORE_THREADED) && !CONFIG_SIMAVR_TRACE && defined(__GNUC__)
+#if defined(SIMAVR_CORE_SLJIT) && defined(SIMAVR_CORE_THREADED) && defined(__GNUC__)
 #define SIMAVR_HAVE_JIT 1
 
 /* Public header prefix of avr_jit_state_t for zero-call fast-skip in sim_core_fast.c */

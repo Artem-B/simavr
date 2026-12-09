@@ -37,6 +37,12 @@
 
 #if SIMAVR_USE_THREADED_CORE
 
+#if CONFIG_SIMAVR_TRACE
+#define _AVR_TRACE_ACTIVE(a) ((a)->trace)
+#else
+#define _AVR_TRACE_ACTIVE(a) (0)
+#endif
+
 static inline uint16_t
 _avr_flash_read16le(avr_t * avr, avr_flashaddr_t addr)
 {
@@ -592,6 +598,10 @@ _avr_build_decode_cache(avr_t * avr, const void * const * op_table)
 avr_flashaddr_t
 avr_run_one(avr_t * avr)
 {
+#if CONFIG_SIMAVR_TRACE
+	if (unlikely(avr->trace))
+		return avr_run_one_trace(avr);
+#endif
 	static const void * const op_table[] = {
 #define DEF_OP_TABLE(name, lbl) [OP_##name] = &&op_##lbl,
 		SIMAVR_OP_LIST(DEF_OP_TABLE)
@@ -709,7 +719,8 @@ avr_run_one(avr_t * avr)
 	if (unlikely(avr->state != cpu_Running || \
 				 _new_rem <= _c || \
 				 avr->interrupt_state != 0 || \
-				 avr->decode_cache != base)) { \
+				 avr->decode_cache != base || \
+				 _AVR_TRACE_ACTIVE(avr))) { \
 		return _npc; \
 	} \
 	rem = _new_rem - _c; \
@@ -737,7 +748,8 @@ jit_reenter:
 				return 0;
 			}
 			if (unlikely(rem <= 0 || avr->state != cpu_Running ||
-						 avr->interrupt_state != 0 || avr->decode_cache != base)) {
+						 avr->interrupt_state != 0 || avr->decode_cache != base ||
+						 _AVR_TRACE_ACTIVE(avr))) {
 				avr->pc = _jw << 1;
 				avr->cycle = end_cycle - (avr_cycle_count_t)rem;
 				return avr->pc;

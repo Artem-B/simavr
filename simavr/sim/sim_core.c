@@ -116,17 +116,19 @@ const char *avr_where(avr_t *avr)
 	return "";
 }
 
-#define STATE(_f, argsf ...)	if (avr->trace) {			\
+#define STATE(_f, argsf ...)	if (unlikely(avr->trace)) {	\
 	const char *symn = avr_where(avr);						\
 	if (symn)												\
 		printf("%04x: %-25s " _f, avr->pc, symn, ## argsf);	\
 }
 
-#define SREG() if (avr->trace && donttrace == 0) {	  \
-	printf("%04x: \t\t\t\t\t\t\t\tSREG = ", avr->pc); \
-	for (int _sbi = 0; _sbi < 8; _sbi++)\
-		printf("%c", avr->sreg[_sbi] ? toupper(_sreg_bit_name[_sbi]) : '.');\
-	printf("\n");\
+#define SREG() if (unlikely(avr->trace) && donttrace == 0) {	\
+	static const char _sreg_upper[] = "CZNVSHTI"; \
+	char _sb[9]; \
+	for (int _sbi = 0; _sbi < 8; _sbi++) \
+		_sb[_sbi] = avr->sreg[_sbi] ? _sreg_upper[_sbi] : '.'; \
+	_sb[8] = '\0'; \
+	printf("%04x: \t\t\t\t\t\t\t\tSREG = %s\n", avr->pc, _sb); \
 }
 
 static const char *get_data_address_string(avr_t* avr, uint16_t addr)
@@ -199,7 +201,7 @@ _avr_flash_read16le(
 #endif
 }
 
-#if !SIMAVR_USE_THREADED_CORE
+#if !SIMAVR_USE_THREADED_CORE || CONFIG_SIMAVR_TRACE
 static inline avr_flashaddr_t
 _avr_flash_wrap(
 	avr_t * avr,
@@ -345,7 +347,7 @@ _avr_set_r16le(
 	_avr_set_r(avr, r + 1, v >> 8);
 }
 
-#if !SIMAVR_USE_THREADED_CORE
+#if !SIMAVR_USE_THREADED_CORE || CONFIG_SIMAVR_TRACE
 static inline void
 _avr_set_r16le_hl(
 	avr_t * avr,
@@ -450,7 +452,7 @@ static inline uint8_t _avr_get_ram(avr_t * avr, uint16_t addr)
 	return _avr_get_ram_slow(avr, addr);
 }
 
-#if !SIMAVR_USE_THREADED_CORE
+#if !SIMAVR_USE_THREADED_CORE || CONFIG_SIMAVR_TRACE
 /*
  * Stack push accessors.
  */
@@ -562,15 +564,11 @@ void _avr_invalid_opcode(avr_t * avr)
  */
 void avr_dump_state(avr_t * avr)
 {
-	if (!avr->trace || donttrace)
+	if (likely(!avr->trace) || donttrace)
 		return;
 
-	int doit = 0;
-
-	for (int r = 0; r < 3 && !doit; r++)
-		if (avr->trace_data->touched[r])
-			doit = 1;
-	if (!doit)
+	if (!(avr->trace_data->touched[0] | avr->trace_data->touched[1] |
+			avr->trace_data->touched[2]))
 		return;
 	printf("                                       ->> ");
 	const int r16[] = { R_SPL, R_XL, R_YL, R_ZL };
@@ -580,10 +578,25 @@ void avr_dump_state(avr_t * avr)
 			REG_TOUCH(avr, r16[i]+1);
 		}
 
-	for (int i = 0; i < 3*32; i++)
-		if (REG_ISTOUCHED(avr, i)) {
+	for (int w = 0; w < 3; w++) {
+		uint32_t mask = avr->trace_data->touched[w];
+		while (mask) {
+#if defined(__GNUC__)
+			int bit = __builtin_ctz(mask);
+			mask &= mask - 1;
+#else
+			int bit = 0;
+			while (!(mask & (1u << bit)))
+				bit++;
+			mask &= ~(1u << bit);
+#endif
+			int i = (w << 5) | bit;
 			printf("%s=%02x ", AVR_REGNAME(i), avr->data[i]);
 		}
+	}
+	avr->trace_data->touched[0] = 0;
+	avr->trace_data->touched[1] = 0;
+	avr->trace_data->touched[2] = 0;
 	printf("\n");
 }
 #endif
@@ -700,11 +713,13 @@ void avr_dump_state(avr_t * avr)
 \****************************************************************************/
 
 #if !SIMAVR_USE_THREADED_CORE
-
 void avr_core_invalidate_decode_cache(avr_t * avr)
 {
 	(void)avr;
 }
+#endif
+
+#if !SIMAVR_USE_THREADED_CORE || CONFIG_SIMAVR_TRACE
 
 static  void
 _avr_flags_zns (struct avr_t * avr, uint8_t res)
@@ -830,7 +845,12 @@ static inline int _avr_is_instruction_32_bits(avr_t * avr, avr_flashaddr_t pc)
  * The number of cycles taken by instruction has been added, but might not be
  * entirely accurate.
  */
-avr_flashaddr_t avr_run_one(avr_t * avr)
+avr_flashaddr_t
+#if SIMAVR_USE_THREADED_CORE && CONFIG_SIMAVR_TRACE
+avr_run_one_trace(avr_t * avr)
+#else
+avr_run_one(avr_t * avr)
+#endif
 {
 run_one_again:
 #if CONFIG_SIMAVR_TRACE
@@ -1720,7 +1740,11 @@ run_one_again:
 
 	if ((avr->state == cpu_Running) &&
 		(avr->run_cycle_count > cycle) &&
-		(avr->interrupt_state == 0))
+		(avr->interrupt_state == 0)
+#if SIMAVR_USE_THREADED_CORE && CONFIG_SIMAVR_TRACE
+		&& avr->trace
+#endif
+		)
 	{
 		avr->run_cycle_count -= cycle;
 		avr->pc = new_pc;
@@ -1730,4 +1754,4 @@ run_one_again:
 	return new_pc;
 }
 
-#endif /* !SIMAVR_USE_THREADED_CORE */
+#endif /* !SIMAVR_USE_THREADED_CORE || CONFIG_SIMAVR_TRACE */

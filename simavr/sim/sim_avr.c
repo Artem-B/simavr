@@ -454,7 +454,8 @@ avr_callback_run_gdb(
 	if (avr->state == cpu_Running) {
 		avr->pc = avr_run_one(avr);
 #if CONFIG_SIMAVR_TRACE
-		avr_dump_state(avr);
+		if (unlikely(avr->trace))
+			avr_dump_state(avr);
 #endif
 	}
 
@@ -516,7 +517,8 @@ avr_callback_run_raw(
 	if (avr->state == cpu_Running) {
 		avr->pc = avr_run_one(avr);
 #if CONFIG_SIMAVR_TRACE
-		avr_dump_state(avr);
+		if (unlikely(avr->trace))
+			avr_dump_state(avr);
 #endif
 	}
 

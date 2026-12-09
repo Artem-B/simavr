@@ -53,4 +53,24 @@ argv_parse(
 	argv_p	argv,
 	char * line );
 
+/*
+ * Parse an unsigned 64-bit integer (decimal or 0x hex), rejecting negative
+ * values, overflow, or trailing garbage. Returns 0 on success, -1 on error.
+ */
+int
+avr_parse_u64(
+	const char * s,
+	uint64_t * out );
+
+/*
+ * Parse an inclusive "min:max" range (either side optional, max <= max_val).
+ * Rejects invalid numbers or min > max. Returns 0 on success, -1 on error.
+ */
+int
+avr_parse_range_u64(
+	const char * s,
+	uint64_t * lo,
+	uint64_t * hi,
+	uint64_t max_val );
+
 #endif /* __SIM_UTILS_H__ */

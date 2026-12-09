@@ -5,6 +5,7 @@
 	traces & curves and display them in gtkwave.
 
 	Copyright 2008, 2009 Michel Pollet <buserror@gmail.com>
+	Copyright 2026 Artem Belevich <artemb@gmail.com>
 
  	This file is part of simavr.
 
@@ -22,6 +23,8 @@
 	along with simavr.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <ctype.h>
+#include <errno.h>
 #include <string.h>
 #include <stdlib.h>
 
@@ -80,4 +83,60 @@ argv_parse(
 	} while (a);
 	argv->argv[argv->argc] = NULL;
 	return argv;
+}
+
+int
+avr_parse_u64(
+	const char * s,
+	uint64_t * out )
+{
+	if (!s || !s[0] || !out)
+		return -1;
+	if (!isdigit((unsigned char)s[0]))
+		return -1;
+	errno = 0;
+	char * end = NULL;
+	unsigned long long v = strtoull(s, &end, 0);
+	if (errno == ERANGE || !end || *end != '\0')
+		return -1;
+	*out = (uint64_t)v;
+	return 0;
+}
+
+int
+avr_parse_range_u64(
+	const char * s,
+	uint64_t * lo,
+	uint64_t * hi,
+	uint64_t max_val )
+{
+	if (!s || !lo || !hi)
+		return -1;
+	const char * sep = strchr(s, ':');
+	if (!sep)
+		return -1;
+
+	uint64_t a = 0;
+	uint64_t b = max_val;
+
+	if (sep > s) {
+		char buf[64];
+		size_t n = (size_t)(sep - s);
+		if (n >= sizeof(buf))
+			return -1;
+		memcpy(buf, s, n);
+		buf[n] = '\0';
+		if (avr_parse_u64(buf, &a) < 0 || a > max_val)
+			return -1;
+	}
+	if (sep[1] != '\0') {
+		if (avr_parse_u64(sep + 1, &b) < 0 || b > max_val)
+			return -1;
+	}
+	if (a > b)
+		return -1;
+
+	*lo = a;
+	*hi = b;
+	return 0;
 }

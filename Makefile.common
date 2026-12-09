@@ -177,8 +177,32 @@ C_LIBDWARF	:= ${shell ls /usr/include/libdwarf/libdwarf.h >/dev/null 2>&1 && \
 LD_LIBDWARF	:= ${shell ls /usr/include/libdwarf/libdwarf.h >/dev/null 2>&1 && \
 			echo -ldwarf}
 
-CFLAGS		+= $(C_LIBELF) $(C_LIBDWARF)
-LDFLAGS		+= $(LD_LIBELF) $(LD_LIBDWARF)
+# Optional inline compression for VCD, FST, and binary traces/logs
+# (auto-detected via pkg-config; override with SIMAVR_ZSTD=0|1, SIMAVR_ZLIB=0|1, SIMAVR_LZ4=0|1)
+SIMAVR_ZSTD	?= auto
+SIMAVR_ZLIB	?= auto
+SIMAVR_LZ4	?= auto
+
+define _SIMAVR_OPT_LIB
+ifeq ($$($(1)),auto)
+C_$(2)	:= $${shell pkg-config --exists $(3) 2>/dev/null && \
+		echo "$$$$(pkg-config --cflags $(3) 2>/dev/null) -D$(4)=1"}
+LD_$(2)	:= $${shell pkg-config --exists $(3) 2>/dev/null && \
+		pkg-config --libs $(3) 2>/dev/null}
+else ifeq ($$($(1)),1)
+C_$(2)	:= $${shell pkg-config --cflags $(3) 2>/dev/null} -D$(4)=1
+LD_$(2)	:= $${shell pkg-config --libs $(3) 2>/dev/null || echo $(5)}
+else ifneq ($$($(1)),0)
+$$(error Invalid $(1)=$$($(1)) (expected auto, 0, or 1))
+endif
+endef
+
+$(eval $(call _SIMAVR_OPT_LIB,SIMAVR_ZSTD,LIBZSTD,libzstd,CONFIG_SIMAVR_ZSTD,-lzstd))
+$(eval $(call _SIMAVR_OPT_LIB,SIMAVR_ZLIB,LIBZLIB,zlib,CONFIG_SIMAVR_ZLIB,-lz))
+$(eval $(call _SIMAVR_OPT_LIB,SIMAVR_LZ4,LIBLZ4,liblz4,CONFIG_SIMAVR_LZ4,-llz4))
+
+CFLAGS		+= $(C_LIBELF) $(C_LIBDWARF) $(C_LIBZSTD) $(C_LIBZLIB) $(C_LIBLZ4)
+LDFLAGS		+= $(LD_LIBELF) $(LD_LIBDWARF) $(LD_LIBZSTD) $(LD_LIBZLIB) $(LD_LIBLZ4)
 
 ifeq (${WIN}, Msys)
 LDFLAGS     	 += -lws2_32

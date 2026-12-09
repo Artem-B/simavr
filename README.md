@@ -86,6 +86,16 @@ graphically as “waveforms” with tools like _gtkwave_ (see below).
 * There are a few examples of real life firmwares running on simavr, including OpenGL rendering of the display…
 * There is some support for _Arduino_
 
+Performance Improvements (vs. [`13d4ed32`][13d4ed32])
+----------------------------------------------------
+Generic `libsimavr` hot-path optimizations with unchanged simulation semantics by default:
+
+* **Core decode & memory fast paths (`sim_core.c`)**: inlined GPR, SRAM, and SP accessors (preserving GDB watchpoints, I/O callbacks, and tracepoints), power-of-2 flash PC wrap, direct watchdog reset dispatch on `WDR`, and fast-path `LPM`/`ELPM` when `SPMCSR.SELFPRGEN` is clear.
+* **IRQ dispatch (`sim_irq.h`, `sim_irq.c`)**: inlined fast path inside `libsimavr` (`SIMAVR_INTERNAL`) for filtered and unhooked `avr_raise_irq` / `avr_raise_irq_float` calls while keeping the public header API and exported symbols unchanged.
+* **Lazy peripheral hooks (`sim_vcd_file.c`, `avr_acomp.c`)**: VCD signal IRQs connect only while recording (or in text mode; source IRQs must outlive `avr_vcd_stop()`/`avr_vcd_close()`), and analog comparator mux dependencies (`ADMUX`/`ADCSRA`/`PRR`) hook only once `ACME` is enabled.
+* **Timers, I/O ports & interrupts (`sim_cycle_timers.c`, `avr_timer.c`, `avr_watchdog.c`, `avr_ioport.c`, `sim_interrupts.c`)**: cycle-timer slot reuse and head-only sleep recompute on cancel, skipped redundant timer cancels and `Tn` pin disconnects, deferred watchdog timer rescheduling on `WDR`, bitmask-driven IOPORT pin updates, and single-pending interrupt dispatch.
+* **Measured throughput vs. [`13d4ed32`][13d4ed32] (`BUILD_MODE=release` `-O2`, Clang 22, Ryzen 9 5900X, `run_cycle_limit=10000`, median of 3 runs)**: `cpu_stress` 172.4 -> 262.7 Mcyc/s (**1.52x**), `io_timer` (Timer0 CTC + 4-port I/O) 131.5 -> 180.4 Mcyc/s (**1.37x**), `alu_m128` 178.3 -> 249.5 Mcyc/s (**1.40x**), `alu_m328p` 173.9 -> 248.4 Mcyc/s (**1.43x**); `BUILD_MODE=fast` (`-O3`) achieves 262.2 / 243.2 / 233.1 Mcyc/s on `cpu_stress` / `alu_m128` / `alu_m328p`.
+
 ## Integration:
 
 - Simavr is the default debugging tool for supported AVR MCUs in [*PlatformIO*](https://platformio.org). If you select a debug build without specifying the tool, simavr will be started.

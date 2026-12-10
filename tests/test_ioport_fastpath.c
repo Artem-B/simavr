@@ -12,6 +12,7 @@
 	- Per-avr IRQ hook-change watchers across every core
 	- Pin hooks that re-enter the port update during an external raise
 	- EXTINT level mode dropping a queued request once the pin is high
+	- General-path state_gen / PORT / PUD rescan on re-entrant pin hooks
 
 	This file is part of simavr.
 
@@ -69,6 +70,8 @@
 #define MEM_EIFR   (IO_EIFR + 0x20)
 #define MEM_EIMSK  (IO_EIMSK + 0x20)
 #define MEM_GPIOR0 (IO_GPIOR0 + 0x20)
+#define MEM_MCUCR  0x55
+#define MCUCR_PUD  (1u << 4)
 #define MEM_PCICR  0x68
 #define MEM_EICRA  0x69
 #define MEM_PCMSK0 0x6b
@@ -1222,6 +1225,303 @@ test_extint_stale_level_pending(void)
 	avr_terminate(avr);
 }
 
+/* -------------------------------------------------------------------------
+ * Test 14: General-path rescan in avr_ioport_update_irqs when a PB0 hook
+ *          mutates port/pin/PUD/hook/flag/external state mid-loop
+ * ------------------------------------------------------------------------- */
+typedef struct {
+	int count;
+	uint32_t vals[8];
+} pin_rec_t;
+
+static void
+record_pin_hook(struct avr_irq_t * irq, uint32_t value, void * param)
+{
+	pin_rec_t * r = (pin_rec_t *)param;
+	if (r->count < 8)
+		r->vals[r->count] = value;
+	r->count++;
+}
+
+typedef enum {
+	RESCAN_DIRECT_PORT_REPLACE,
+	RESCAN_DIRECT_PORT_EMPTY_TODO,
+	RESCAN_RAISE_PB3_HIGH,
+	RESCAN_RAISE_PB2_HIGH,
+	RESCAN_RAISE_PB3_LOW,
+	RESCAN_PUD_DISABLE,
+	RESCAN_PUD_ENABLE,
+	RESCAN_NO_PULLUPS_ON,
+	RESCAN_PB2_UNFILTER,
+	RESCAN_PB2_SET_NOT,
+	RESCAN_SET_EXTERNAL_PB5_LOW,
+	RESCAN_DDRB_PB2_IN,
+	RESCAN_PORTB_WRITE_AND_RESTORE,
+} rescan_mode_t;
+
+typedef struct {
+	avr_t * avr;
+	avr_irq_t * pb;
+	pin_rec_t rec[8];
+	rescan_mode_t mode;
+	int fired;
+} rescan_fix_t;
+
+static void
+rescan_pb0_hook(struct avr_irq_t * irq, uint32_t value, void * param)
+{
+	rescan_fix_t * f = (rescan_fix_t *)param;
+	f->fired++;
+	switch (f->mode) {
+		case RESCAN_DIRECT_PORT_REPLACE:
+			/* Bypass avr_ioport_write: clear PB2, set PB5 */
+			f->avr->data[MEM_PORTB] = 0x21;
+			break;
+		case RESCAN_DIRECT_PORT_EMPTY_TODO:
+			/* Bypass avr_ioport_write when no other pins were in todo: set PB6 */
+			f->avr->data[MEM_PORTB] = 0x41;
+			break;
+		case RESCAN_RAISE_PB3_HIGH:
+			avr_raise_irq(f->pb + IOPORT_IRQ_PIN3, 1);
+			break;
+		case RESCAN_RAISE_PB2_HIGH:
+			avr_raise_irq(f->pb + IOPORT_IRQ_PIN2, 1);
+			break;
+		case RESCAN_RAISE_PB3_LOW:
+			avr_raise_irq(f->pb + IOPORT_IRQ_PIN3, 0);
+			break;
+		case RESCAN_PUD_DISABLE:
+			f->avr->data[MEM_MCUCR] |= MCUCR_PUD;
+			break;
+		case RESCAN_PUD_ENABLE:
+			f->avr->data[MEM_MCUCR] &= (uint8_t)~MCUCR_PUD;
+			break;
+		case RESCAN_NO_PULLUPS_ON:
+			f->avr->options.no_pullups = 1;
+			break;
+		case RESCAN_PB2_UNFILTER:
+			avr_irq_set_flags(f->pb + IOPORT_IRQ_PIN2,
+					f->pb[IOPORT_IRQ_PIN2].flags & ~IRQ_FLAG_FILTERED);
+			break;
+		case RESCAN_PB2_SET_NOT:
+			avr_irq_set_flags(f->pb + IOPORT_IRQ_PIN2,
+					f->pb[IOPORT_IRQ_PIN2].flags | IRQ_FLAG_NOT);
+			break;
+		case RESCAN_SET_EXTERNAL_PB5_LOW: {
+			avr_ioport_external_t ext = { .name = 'B', .mask = 0x20, .value = 0x00 };
+			avr_ioctl(f->avr, AVR_IOCTL_IOPORT_SET_EXTERNAL('B'), &ext);
+			break;
+		}
+		case RESCAN_DDRB_PB2_IN:
+			io_write(f->avr, MEM_DDRB, 0x01);
+			break;
+		case RESCAN_PORTB_WRITE_AND_RESTORE:
+			io_write(f->avr, MEM_PORTB, 0x00);
+			f->avr->data[MEM_PORTB] = 0x05;
+			break;
+	}
+}
+
+static void
+rescan_pb1_pud_enable(struct avr_irq_t * irq, uint32_t value, void * param)
+{
+	avr_t * avr = (avr_t *)param;
+	avr->data[MEM_MCUCR] &= (uint8_t)~MCUCR_PUD;
+}
+
+static void
+rescan_pb1_no_pullups_off(struct avr_irq_t * irq, uint32_t value, void * param)
+{
+	avr_t * avr = (avr_t *)param;
+	avr->options.no_pullups = 0;
+}
+
+static void
+rescan_pcint_toggle_pb0(struct avr_irq_t * irq, uint32_t value, void * param)
+{
+	avr_t * avr = (avr_t *)param;
+	if (value)
+		io_write(avr, MEM_PORTB, avr->data[MEM_PORTB] ^ 0x01);
+}
+
+static void
+rescan_setup(rescan_fix_t * f, rescan_mode_t mode, uint8_t ddr, uint8_t port,
+		uint8_t rec_mask)
+{
+	static const uint16_t idle[] = { OP_SEI, OP_RJMP(-1) };
+	memset(f, 0, sizeof(*f));
+	f->avr = make_m328p(idle, sizeof(idle) / sizeof(idle[0]));
+	f->pb = avr_io_getirq(f->avr, AVR_IOCTL_IOPORT_GETIRQ('B'), 0);
+	f->mode = mode;
+	io_write(f->avr, MEM_DDRB, ddr);
+	io_write(f->avr, MEM_PORTB, port);
+	avr_irq_register_notify(f->pb + IOPORT_IRQ_PIN0, rescan_pb0_hook, f);
+	for (int i = 0; i < 8; i++)
+		if (rec_mask & (1u << i))
+			avr_irq_register_notify(f->pb + i, record_pin_hook, &f->rec[i]);
+}
+
+static void
+test_general_path_rescan(void)
+{
+	rescan_fix_t f;
+
+	/* 1a: PB0 hook directly mutates avr->data[PORTB] (clearing PB2, setting PB5) */
+	rescan_setup(&f, RESCAN_DIRECT_PORT_REPLACE, 0xff, 0x00, (1u << 2) | (1u << 5));
+	io_write(f.avr, MEM_PORTB, 0x05);
+	if (f.fired != 1 || f.rec[2].count != 0 || f.pb[2].value != 0 ||
+			f.rec[5].count != 1 || f.rec[5].vals[0] != 1 || f.pb[5].value != 1 ||
+			f.avr->data[MEM_PINB] != 0x21 || f.avr->data[MEM_PORTB] != 0x21)
+		fail("rescan 1a: fired=%d rec2=%d/%u rec5=%d/%u PINB=%02x PORTB=%02x",
+			 f.fired, f.rec[2].count, f.pb[2].value, f.rec[5].count, f.pb[5].value,
+			 f.avr->data[MEM_PINB], f.avr->data[MEM_PORTB]);
+	avr_terminate(f.avr);
+
+	/* 1b: PB0 hook directly mutates avr->data[PORTB] when todo becomes empty after PB0 */
+	rescan_setup(&f, RESCAN_DIRECT_PORT_EMPTY_TODO, 0xff, 0x00, 1u << 6);
+	io_write(f.avr, MEM_PORTB, 0x01);
+	if (f.rec[6].count != 1 || f.rec[6].vals[0] != 1 || f.pb[6].value != 1 ||
+			f.avr->data[MEM_PINB] != 0x41)
+		fail("rescan 1b: PB6 count=%d val=%u PINB=%02x",
+			 f.rec[6].count, f.pb[6].value, f.avr->data[MEM_PINB]);
+	avr_terminate(f.avr);
+
+	/* 2a: PB0 hook calls avr_raise_irq(PB3, 1) while PB3 output target is 0 */
+	rescan_setup(&f, RESCAN_RAISE_PB3_HIGH, 0x09, 0x00, 1u << 3);
+	io_write(f.avr, MEM_PORTB, 0x01);
+	if (f.rec[3].count != 2 || f.rec[3].vals[0] != 1 || f.rec[3].vals[1] != 0 ||
+			f.pb[3].value != 0 || f.avr->data[MEM_PINB] != 0x01)
+		fail("rescan 2a: PB3 count=%d [%u,%u] val=%u PINB=%02x",
+			 f.rec[3].count, f.rec[3].vals[0], f.rec[3].vals[1], f.pb[3].value,
+			 f.avr->data[MEM_PINB]);
+	avr_terminate(f.avr);
+
+	/* 3a: PB0 hook sets MCUCR.PUD (0->1), cancelling PB4 input pull-up */
+	rescan_setup(&f, RESCAN_PUD_DISABLE, 0x01, 0x00, 1u << 4);
+	f.avr->data[MEM_MCUCR] &= (uint8_t)~MCUCR_PUD;
+	io_write(f.avr, MEM_PORTB, 0x11);
+	if (f.rec[4].count != 0 || f.pb[4].value != 0 || (f.avr->data[MEM_PINB] & 0x10))
+		fail("rescan 3a: PB4 pull-up not cancelled by PUD=1 (count=%d val=%u PINB=%02x)",
+			 f.rec[4].count, f.pb[4].value, f.avr->data[MEM_PINB]);
+	avr_terminate(f.avr);
+
+	/* 3b: PB0 hook clears MCUCR.PUD (1->0), activating PB4 input pull-up */
+	rescan_setup(&f, RESCAN_PUD_ENABLE, 0x01, 0x00, 1u << 4);
+	f.avr->data[MEM_MCUCR] |= MCUCR_PUD;
+	io_write(f.avr, MEM_PORTB, 0x10);
+	io_write(f.avr, MEM_PORTB, 0x11);
+	if (f.rec[4].count != 1 || f.rec[4].vals[0] != 1 || f.pb[4].value != 1 ||
+			!(f.avr->data[MEM_PINB] & 0x10))
+		fail("rescan 3b: PB4 pull-up not activated by PUD=0 (count=%d val=%u PINB=%02x)",
+			 f.rec[4].count, f.pb[4].value, f.avr->data[MEM_PINB]);
+	avr_terminate(f.avr);
+
+	/* 3c: PB0 hook sets MCUCR.PUD (0->1) and PB1 hook clears it (1->0) */
+	rescan_setup(&f, RESCAN_PUD_DISABLE, 0x03, 0x00, 1u << 4);
+	f.avr->data[MEM_MCUCR] &= (uint8_t)~MCUCR_PUD;
+	avr_irq_register_notify(f.pb + IOPORT_IRQ_PIN1, rescan_pb1_pud_enable, f.avr);
+	io_write(f.avr, MEM_PORTB, 0x13);
+	if (f.rec[4].count != 1 || f.rec[4].vals[0] != 1 || f.pb[4].value != 1 ||
+			!(f.avr->data[MEM_PINB] & 0x10))
+		fail("rescan 3c: PB4 pull-up missed after PUD 0->1->0 (count=%d val=%u PINB=%02x)",
+			 f.rec[4].count, f.pb[4].value, f.avr->data[MEM_PINB]);
+	avr_terminate(f.avr);
+
+	/* 3d: PB0 hook sets avr->options.no_pullups=1, cancelling PB4 pull-up */
+	rescan_setup(&f, RESCAN_NO_PULLUPS_ON, 0x01, 0x00, 1u << 4);
+	io_write(f.avr, MEM_PORTB, 0x11);
+	if (f.rec[4].count != 0 || f.pb[4].value != 0 || (f.avr->data[MEM_PINB] & 0x10))
+		fail("rescan 3d: PB4 pull-up not cancelled by no_pullups=1 (count=%d val=%u PINB=%02x)",
+			 f.rec[4].count, f.pb[4].value, f.avr->data[MEM_PINB]);
+	avr_terminate(f.avr);
+
+	/* 3e: PB0 hook sets no_pullups=1 and PB1 hook clears it back to 0 */
+	rescan_setup(&f, RESCAN_NO_PULLUPS_ON, 0x03, 0x00, 1u << 4);
+	avr_irq_register_notify(f.pb + IOPORT_IRQ_PIN1, rescan_pb1_no_pullups_off, f.avr);
+	io_write(f.avr, MEM_PORTB, 0x13);
+	if (f.rec[4].count != 1 || f.rec[4].vals[0] != 1 || f.pb[4].value != 1 ||
+			!(f.avr->data[MEM_PINB] & 0x10))
+		fail("rescan 3e: PB4 pull-up missed after no_pullups 0->1->0 (count=%d val=%u PINB=%02x)",
+			 f.rec[4].count, f.pb[4].value, f.avr->data[MEM_PINB]);
+	avr_terminate(f.avr);
+
+	/* 4a: PB0 hook clears IRQ_FLAG_FILTERED on PB2 (already 1) -> PB2 re-raises */
+	rescan_setup(&f, RESCAN_PB2_UNFILTER, 0x05, 0x04, 1u << 2);
+	io_write(f.avr, MEM_PORTB, 0x05);
+	if (f.rec[2].count != 1 || f.rec[2].vals[0] != 1)
+		fail("rescan 4a: unfiltered PB2 expected 1 raise(1), got count=%d val=%u",
+			 f.rec[2].count, f.rec[2].vals[0]);
+	avr_terminate(f.avr);
+
+	/* 4b: PB0 hook sets IRQ_FLAG_NOT on PB2 (already 1) -> PB2 raises 0 */
+	rescan_setup(&f, RESCAN_PB2_SET_NOT, 0x05, 0x04, 1u << 2);
+	io_write(f.avr, MEM_PORTB, 0x05);
+	if (f.rec[2].count != 1 || f.rec[2].vals[0] != 0 || f.pb[2].value != 0)
+		fail("rescan 4b: NOT PB2 expected 1 raise(0), got count=%d rec=%u val=%u",
+			 f.rec[2].count, f.rec[2].vals[0], f.pb[2].value);
+	avr_terminate(f.avr);
+
+	/* 5: PB5 in outer todo via internal pull-up; PB0 hook overrides with SET_EXTERNAL=0 */
+	rescan_setup(&f, RESCAN_SET_EXTERNAL_PB5_LOW, 0x01, 0x00, 1u << 5);
+	io_write(f.avr, MEM_PORTB, 0x21);
+	if (f.rec[5].count != 0 || f.pb[5].value != 0 || (f.avr->data[MEM_PINB] & 0x20))
+		fail("rescan 5: SET_EXTERNAL(PB5=0) overridden by stale todo (count=%d val=%u PINB=%02x)",
+			 f.rec[5].count, f.pb[5].value, f.avr->data[MEM_PINB]);
+	avr_terminate(f.avr);
+
+	/* 6a: PB0 hook writes DDRB (PB2 becomes externally pulled input -> 1), outer DDR restores 0 */
+	rescan_setup(&f, RESCAN_DDRB_PB2_IN, 0x05, 0x00, 1u << 2);
+	{
+		avr_ioport_external_t ext = { .name = 'B', .mask = 0x04, .value = 0x04 };
+		avr_ioctl(f.avr, AVR_IOCTL_IOPORT_SET_EXTERNAL('B'), &ext);
+	}
+	io_write(f.avr, MEM_PORTB, 0x01);
+	if (f.rec[2].count != 2 || f.rec[2].vals[0] != 1 || f.rec[2].vals[1] != 0 ||
+			f.pb[2].value != 0)
+		fail("rescan 6a: DDRB write missed rescan (count=%d [%u,%u] val=%u)",
+			 f.rec[2].count, f.rec[2].vals[0], f.rec[2].vals[1], f.pb[2].value);
+	avr_terminate(f.avr);
+
+	/* 6b: PB0 hook writes PORTB via avr_ioport_write (dropping PB2) and restores PORTB */
+	rescan_setup(&f, RESCAN_PORTB_WRITE_AND_RESTORE, 0x05, 0x04, 1u << 2);
+	io_write(f.avr, MEM_PORTB, 0x05);
+	if (f.rec[2].count != 2 || f.rec[2].vals[0] != 0 || f.rec[2].vals[1] != 1 ||
+			f.pb[2].value != 1 || f.avr->data[MEM_PINB] != 0x05)
+		fail("rescan 6b: PORTB write missed rescan (count=%d [%u,%u] val=%u PINB=%02x)",
+			 f.rec[2].count, f.rec[2].vals[0], f.rec[2].vals[1], f.pb[2].value,
+			 f.avr->data[MEM_PINB]);
+	avr_terminate(f.avr);
+
+	/* 7a (MF1 output_busy): PB2 irq_notify busy during OUTPUT|0 raise; PB0 hook raises PB2=1 */
+	rescan_setup(&f, RESCAN_RAISE_PB2_HIGH, 0x05, 0x00, 1u << 2);
+	avr_irq_set_flags(f.pb + IOPORT_IRQ_PIN0,
+			f.pb[IOPORT_IRQ_PIN0].flags & ~IRQ_FLAG_FILTERED);
+	io_write(f.avr, MEM_PCMSK0, 0x04);
+	io_write(f.avr, MEM_PCICR, 0x01);
+	f.avr->data[MEM_PCIFR] = 0;
+	avr_raise_irq(f.pb + IOPORT_IRQ_PIN2, AVR_IOPORT_OUTPUT | 0);
+	if (f.rec[2].count != 3 || f.rec[2].vals[0] != 1 || f.rec[2].vals[1] != 0 ||
+			f.rec[2].vals[2] != (AVR_IOPORT_OUTPUT | 0) ||
+			(f.avr->data[MEM_PCIFR] & 0x01) != 0x01)
+		fail("rescan 7a (output_busy): rec2 count=%d [%x,%x,%x] PCIFR=%02x",
+			 f.rec[2].count, f.rec[2].vals[0], f.rec[2].vals[1], f.rec[2].vals[2],
+			 f.avr->data[MEM_PCIFR]);
+	avr_terminate(f.avr);
+
+	/* 7b (MF1 pcint_busy): PB3 irq_notify busy in PCINT callback; PB0 hook raises PB3=0 */
+	rescan_setup(&f, RESCAN_RAISE_PB3_LOW, 0x01, 0x08, 1u << 3);
+	io_write(f.avr, MEM_PCMSK0, 0x08);
+	avr_irq_register_notify(avr_get_interrupt_irq(f.avr, 3) + AVR_INT_IRQ_PENDING,
+			rescan_pcint_toggle_pb0, f.avr);
+	avr_raise_irq(f.pb + IOPORT_IRQ_PIN3, 0);
+	if (f.rec[3].count != 3 || f.rec[3].vals[0] != 0 || f.rec[3].vals[1] != 1 ||
+			f.rec[3].vals[2] != 0 || f.avr->data[MEM_PINB] != 0x09)
+		fail("rescan 7b (pcint_busy): rec3 count=%d [%u,%u,%u] PINB=%02x",
+			 f.rec[3].count, f.rec[3].vals[0], f.rec[3].vals[1], f.rec[3].vals[2],
+			 f.avr->data[MEM_PINB]);
+	avr_terminate(f.avr);
+}
+
 int main(int argc, char ** argv)
 {
 	tests_init(argc, argv);
@@ -1239,6 +1539,7 @@ int main(int argc, char ** argv)
 	test_all_cores_watchers();
 	test_reentrant_pin_hook();
 	test_extint_stale_level_pending();
+	test_general_path_rescan();
 
 	tests_success();
 	return 0;

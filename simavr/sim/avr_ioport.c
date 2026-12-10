@@ -59,6 +59,8 @@ avr_ioport_hook_change(
 	avr_ioport_t * p = (avr_ioport_t *)param;
 	uint32_t idx = irq->irq;
 
+	p->state_gen++;
+
 	if (idx < IOPORT_IRQ_PIN_ALL) {
 		uint8_t bit = (uint8_t)(1u << idx);
 		if (_avr_irq_has_other_hooks(irq, avr_ioport_irq_notify, p))
@@ -303,20 +305,27 @@ avr_ioport_update_irqs(
 		if (unlikely(toggled))
 			avr_ioport_check_pcint(avr, p, toggled);
 	} else {
-		// General path: an external hook may write PORT re-entrantly, so
-		// re-read PORT before each step and update r_pin/PCINT per pin,
-		// still bypassing the avr_ioport_irq_notify self-loop. DDR stays the
-		// value seen on entry, as in the original per-pin raise loop; the
-		// re-entrant write's own update handles a DDR change.
+		// General path: reuse the active/out_vals/changed already computed
+		// above and only rescan remaining pins when a hook/callback could have
+		// invalidated them. state_gen covers port/DDR writes, hook/flag
+		// changes, pin IRQ notifies, resets, and SET_EXTERNAL; the direct
+		// comparisons cover raw PORT/PUD/no_pullups writes. pin_notify_busy
+		// forces a rescan when a higher pin's avr_ioport_irq_notify is already
+		// on the call stack (hook->busy != 0), where a nested avr_raise_irq on
+		// that pin skips avr_ioport_irq_notify and mutates irq->value without
+		// bumping state_gen. Raw external irq->value writes and unregistering
+		// the internal avr_ioport_irq_notify hook are out of contract. DDR
+		// stays the value seen on entry, as in the original per-pin raise
+		// loop; the re-entrant write's own update handles a DDR change.
 		uint8_t done = 0;
-		for (;;) {
-			port = avr->data[p->r_port];
-			active = avr_ioport_compute_active(avr, p, ddr, port, &out_vals);
-			uint8_t todo = _avr_ioport_pins_to_raise(p, active & ~done, out_vals);
-			if (!todo)
-				break;
+		uint8_t todo = changed;
+		uint8_t pud_val = p->pud.reg ? avr->data[p->pud.reg] : 0;
+		uint8_t no_pullups = avr->options.no_pullups;
+
+		while (todo) {
 			int i = _avr_ctz8(todo);
 			uint8_t bit = (uint8_t)(1u << i);
+			todo &= (uint8_t)~bit;
 			done |= (uint8_t)((2u << i) - 1u);
 
 			avr_irq_t * pin_irq = irqs + i;
@@ -328,6 +337,8 @@ avr_ioport_update_irqs(
 			uint32_t old_val = pin_irq->value;
 			if (!_avr_ioport_pin_needs_raise(p, pin_irq, i, output))
 				continue;
+
+			uint32_t gen = p->state_gen;
 
 			uint8_t old_pin = avr->data[p->r_pin];
 			uint8_t new_pin = (old_pin & ~bit) | (output ? bit : 0);
@@ -351,6 +362,19 @@ avr_ioport_update_irqs(
 					p->pin_init_mask |= bit;
 			} else
 				pin_irq->value = output;
+
+			if (done != 0xff && unlikely(p->state_gen != gen ||
+					(p->pin_notify_busy & ~done) ||
+					avr->data[p->r_port] != port ||
+					(p->pud.reg && avr->data[p->pud.reg] != pud_val) ||
+					avr->options.no_pullups != no_pullups)) {
+				port = avr->data[p->r_port];
+				if (p->pud.reg)
+					pud_val = avr->data[p->pud.reg];
+				no_pullups = avr->options.no_pullups;
+				active = avr_ioport_compute_active(avr, p, ddr, port, &out_vals);
+				todo = _avr_ioport_pins_to_raise(p, active & ~done, out_vals);
+			}
 		}
 
 		ddr = avr->data[p->r_ddr];
@@ -374,6 +398,7 @@ avr_ioport_write(
 {
 	avr_ioport_t * p = (avr_ioport_t *)param;
 
+	p->state_gen++;
 	D(if (avr->data[addr] != v) printf("** PORT%c(%02x) = %02x\r\n", p->name, addr, v);)
 	avr_core_watch_write(avr, addr, v);
 	avr_raise_irq(p->io.irq + IOPORT_IRQ_REG_PORT, v);
@@ -426,6 +451,7 @@ avr_ioport_ddr_write(
 {
 	avr_ioport_t * p = (avr_ioport_t *)param;
 
+	p->state_gen++;
 	D(if (avr->data[addr] != v) printf("** DDR%c(%02x) = %02x\r\n", p->name, addr, v);)
 	avr_raise_irq(p->io.irq + IOPORT_IRQ_DIRECTION_ALL, v);
 	avr_core_watch_write(avr, addr, v);
@@ -437,8 +463,8 @@ avr_ioport_ddr_write(
  * AVR code, or any external piece of code that see fit to do it.
  * Either way, this will raise pin change interrupts, if needed
  */
-void
-avr_ioport_irq_notify(
+static void
+avr_ioport_irq_notify_body(
 		struct avr_irq_t * irq,
 		uint32_t value,
 		void * param)
@@ -449,6 +475,8 @@ avr_ioport_irq_notify(
 	int            output = value & AVR_IOPORT_OUTPUT;
 	uint8_t        ddr = avr->data[p->r_ddr];
 	uint8_t        mask, new_pin, old_value;
+
+	p->state_gen++;
 
 	if (irq->irq == IOPORT_IRQ_PIN_ALL_IN)
 		mask = 0xff;
@@ -526,12 +554,29 @@ avr_ioport_irq_notify(
 	}
 }
 
+void
+avr_ioport_irq_notify(
+		struct avr_irq_t * irq,
+		uint32_t value,
+		void * param)
+{
+	avr_ioport_t * p = (avr_ioport_t *)param;
+	uint8_t notify_bit = (irq->irq < IOPORT_IRQ_PIN_ALL) ?
+			(uint8_t)(1u << irq->irq) : 0;
+
+	p->pin_notify_busy |= notify_bit;
+	avr_ioport_irq_notify_body(irq, value, param);
+	p->pin_notify_busy &= (uint8_t)~notify_bit;
+}
+
 static void
 avr_ioport_reset(
 		avr_io_t * port)
 {
 	avr_ioport_t * p = (avr_ioport_t *)port;
 	avr_t * avr = p->io.avr;
+
+	p->state_gen++;
 
 	if (p->io.irq) { // PORTA is dummy in atmega8
 		for (int i = 0; i < IOPORT_IRQ_PIN_ALL; i++)
@@ -628,6 +673,7 @@ avr_ioport_ioctl(
 				avr_ioport_external_t * m = (avr_ioport_external_t*)io_param;
 				p->external.pull_mask = m->mask;
 				p->external.pull_value = m->value;
+				p->state_gen++;
 				// Propagate the new pull levels through the pin IRQs so their
 				// values, pin_irq_val and any connected hooks (extint, timer
 				// ICP, ...) follow the real pin level; a later raise of the
@@ -696,6 +742,9 @@ void avr_ioport_init(avr_t * avr, avr_ioport_t * p)
 	p->pin_init_mask = 0;
 	p->pin_special_flags = 0;
 	p->pin_read_registered = 0;
+	p->pin_ext_driven = 0;
+	p->pin_notify_busy = 0;
+	p->state_gen = 0;
 	_avr_irq_set_hook_change_cb(p->io.irq, IOPORT_IRQ_COUNT,
 			avr_ioport_hook_change, p);
 

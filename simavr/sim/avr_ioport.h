@@ -133,6 +133,8 @@ typedef struct avr_ioport_t {
 	uint8_t		pin_special_flags;	// bitmask of PIN0..7 with NOT or !FILTERED
 	uint8_t		pin_read_registered;// non-zero if avr_ioport_read is registered
 	uint8_t		pin_ext_driven;		// bitmask of PIN0..7 ever driven via irq_notify
+	uint8_t		pin_notify_busy;	// bitmask of PIN0..7 currently inside irq_notify
+	uint32_t	state_gen;			// incremented on port/pin/hook/pullup mutations
 } avr_ioport_t;
 
 void avr_ioport_init(avr_t * avr, avr_ioport_t * port);

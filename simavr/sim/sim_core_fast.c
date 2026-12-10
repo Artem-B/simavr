@@ -598,8 +598,9 @@ _avr_build_decode_cache(avr_t * avr, const void * const * op_table)
 	return cache;
 }
 
-avr_flashaddr_t
-avr_run_one(avr_t * avr)
+static avr_flashaddr_t
+_avr_run_fast(avr_t * avr, int batched, avr_cycle_count_t batch_end,
+			  avr_cycle_count_t tracked_limit)
 {
 #if CONFIG_SIMAVR_TRACE
 	if (unlikely(avr->trace))
@@ -638,18 +639,31 @@ avr_run_one(avr_t * avr)
 	const int has_gdb = avr->gdb != NULL;
 	const int has_sram_tp = avr->sram_tracepoint_count != 0;
 	const avr_io_addr_t sp_io = AVR_DATA_TO_IO(R_SPL);
-	const int fast_sp = !has_gdb && !has_sram_tp &&
-		!avr->io[sp_io].w.c && !avr->io[sp_io].irq &&
-		!avr->io[sp_io + 1].w.c && !avr->io[sp_io + 1].irq;
+#define FAST_SP_NOW() \
+	(!has_gdb && !has_sram_tp && \
+	 !avr->io[sp_io].w.c && !avr->io[sp_io].irq && \
+	 !avr->io[sp_io + 1].w.c && !avr->io[sp_io + 1].irq)
+	const int fast_sp = FAST_SP_NOW();
 
 	avr_trace_t * const bin_trace = (avr_trace_t *)avr->bin_trace;
+	const avr_cycle_count_t start_cycle = avr->cycle;
+	avr_flashaddr_t exit_next_pc = 0;
+
 	/*
 	 * When interrupt_state != 0, execute a single instruction before returning
 	 * to avr_service_interrupts() so pure dispatches need not test it per-op.
 	 */
-	avr_cycle_count_t raw_rem = avr->interrupt_state ? 1 : avr->run_cycle_count;
-	if (unlikely(raw_rem > (1ULL << 60)))
-		raw_rem = (1ULL << 60);
+	avr_cycle_count_t raw_rem;
+	if (batched) {
+		raw_rem = _avr_batch_slice_cycles(avr, batch_end);
+		if (unlikely(raw_rem > (1ULL << 60)))
+			raw_rem = (1ULL << 60);
+		avr->run_cycle_count = raw_rem;
+	} else {
+		raw_rem = avr->interrupt_state ? 1 : avr->run_cycle_count;
+		if (unlikely(raw_rem > (1ULL << 60)))
+			raw_rem = (1ULL << 60);
+	}
 	int64_t rem = (int64_t)raw_rem;
 	avr_cycle_count_t end_cycle = avr->cycle + raw_rem;
 	const avr_decoded_insn_t * ip = base + (avr->pc >> 1);
@@ -683,7 +697,8 @@ avr_run_one(avr_t * avr)
 	if (unlikely(rem <= 0)) { \
 		avr->pc = (uint32_t)((last_ip) - base) << 1; \
 		avr->cycle = end_cycle - (avr_cycle_count_t)rem; \
-		return (uint32_t)((next_ip) - base) << 1; \
+		exit_next_pc = (uint32_t)((next_ip) - base) << 1; \
+		goto slice_done; \
 	} \
 	ip = (next_ip); \
 	RECORD_BIN_TRACE(end_cycle - (avr_cycle_count_t)rem, ip); \
@@ -721,9 +736,9 @@ avr_run_one(avr_t * avr)
 	avr->run_cycle_count = (avr_cycle_count_t)rem; \
 } while (0)
 
-#define DISPATCH_AFTER_CALL(cyc, next_pc) do { \
+#define DISPATCH_AFTER_CALL(cyc, next_pc_arg) do { \
 	int64_t _c = (cyc); \
-	avr_flashaddr_t _npc = (next_pc); \
+	avr_flashaddr_t _npc = (next_pc_arg); \
 	avr_cycle_count_t _new_cyc = avr->cycle + (avr_cycle_count_t)_c; \
 	avr->cycle = _new_cyc; \
 	avr_cycle_count_t _raw = avr->run_cycle_count; \
@@ -735,8 +750,15 @@ avr_run_one(avr_t * avr)
 				 avr->interrupt_state != 0 || \
 				 avr->decode_cache != base || \
 				 avr->bin_trace != bin_trace || \
+				 (avr->sram_tracepoint_count != 0) != has_sram_tp || \
+				 (avr->gdb != NULL) != has_gdb || \
+				 FAST_SP_NOW() != fast_sp || \
+				 (batched && (avr->batch_end_cycle == 0 || \
+				  (tracked_limit ? avr->run_cycle_limit != tracked_limit \
+				                 : avr->run_cycle_limit <= 1))) || \
 				 _AVR_TRACE_ACTIVE(avr))) { \
-		return _npc; \
+		exit_next_pc = _npc; \
+		goto slice_done; \
 	} \
 	rem = _new_rem - _c; \
 	avr->run_cycle_count = (avr_cycle_count_t)rem; \
@@ -768,7 +790,8 @@ jit_reenter:
 						 _AVR_TRACE_ACTIVE(avr))) {
 				avr->pc = _jw << 1;
 				avr->cycle = end_cycle - (avr_cycle_count_t)rem;
-				return avr->pc;
+				exit_next_pc = avr->pc;
+				goto slice_done;
 			}
 			ip = base + _jw;
 		}
@@ -985,11 +1008,20 @@ op_sreg_bit:
 	DISPATCH_PURE(1, ip + 1);
 
 op_sei_cli:
-	avr_sreg_set(avr, S_I, ip->r);
-	if (unlikely(avr->interrupt_state != 0)) {
-		avr->pc = (uint32_t)(ip - base) << 1;
-		avr->cycle = end_cycle - (avr_cycle_count_t)rem + 1;
-		return (uint32_t)((ip + 1) - base) << 1;
+	if (ip->r) {
+		if (!sreg[S_I]) {
+			sreg[S_I] = 1;
+			if (unlikely(rem <= 1 || avr_has_pending_interrupts(avr))) {
+				avr->interrupt_state = -1;
+				avr->pc = (uint32_t)(ip - base) << 1;
+				avr->cycle = end_cycle - (avr_cycle_count_t)rem + 1;
+				exit_next_pc = (uint32_t)((ip + 1) - base) << 1;
+				goto slice_done;
+			}
+		}
+	} else {
+		sreg[S_I] = 0;
+		avr->interrupt_state = 0;
 	}
 	DISPATCH_PURE(1, ip + 1);
 
@@ -1064,11 +1096,16 @@ op_ret: {
 }
 
 op_reti: {
+	uint32_t cyc = 2u + avr->address_size;
 	SYNC_BEFORE_CALL();
 	avr_sreg_set(avr, S_I, 1);
 	avr_interrupt_reti(avr);
 	avr_flashaddr_t new_pc = _avr_pop_addr(avr);
-	DISPATCH_AFTER_CALL(2 + avr->address_size, new_pc);
+	if (avr->interrupt_state < 0 && avr->state == cpu_Running && sreg[S_I] &&
+		avr->run_cycle_count > (avr_cycle_count_t)cyc &&
+		!avr_has_pending_interrupts(avr))
+		avr->interrupt_state = 0;
+	DISPATCH_AFTER_CALL(cyc, new_pc);
 }
 
 op_lpm: {
@@ -1490,7 +1527,8 @@ op_rjmp:
 		rem -= 2;
 		avr->pc = (uint32_t)(ip - base) << 1;
 		avr->cycle = end_cycle - (avr_cycle_count_t)rem;
-		return avr->pc;
+		exit_next_pc = avr->pc;
+		goto slice_done;
 	}
 	DISPATCH_PURE(2, base + ip->imm32);
 
@@ -1821,6 +1859,78 @@ op_oob:
 	crash(avr);
 	return 0;
 
+slice_done:
+	if (!batched)
+		return exit_next_pc;
+	avr->pc = exit_next_pc;
+#if CONFIG_SIMAVR_TRACE
+	if (unlikely(avr->trace))
+		avr_dump_state(avr);
+#endif
+	{
+		avr_cycle_count_t prev_cycle = avr->cycle;
+		if (avr->cycle >= avr->next_timer_cycle)
+			avr_cycle_timer_process(avr);
+		if (unlikely(avr->batch_end_cycle == 0 || avr->cycle < prev_cycle))
+			return avr->pc;
+
+		if (unlikely(!sreg[S_I] && avr->state == cpu_Running &&
+					 avr->pc <= avr->flashend && JMP_TO_SELF(avr))) {
+			_avr_gracefully_quit(avr, "rjmp .-2 with interrupts off");
+			return avr->pc;
+		}
+
+		if (unlikely(avr->state != cpu_Running))
+			return avr->pc;
+
+		if (avr->interrupt_state) {
+			if (unlikely(avr->interrupt_state < 0)) {
+				if (likely(sreg[S_I])) {
+					if (++avr->interrupt_state == 0)
+						avr->interrupt_state = (int8_t)avr_has_pending_interrupts(avr);
+				}
+			} else if (likely(sreg[S_I])) {
+				avr_service_interrupts(avr);
+			}
+		}
+
+		if (unlikely(avr->state != cpu_Running || avr->gdb != NULL ||
+					 _AVR_TRACE_ACTIVE(avr) ||
+					 avr->bin_trace != bin_trace ||
+					 avr->decode_cache != base ||
+					 (avr->sram_tracepoint_count != 0) != has_sram_tp ||
+					 FAST_SP_NOW() != fast_sp ||
+					 avr->run_cycle_limit <= 1))
+			return avr->pc;
+
+		if (unlikely(tracked_limit && avr->run_cycle_limit != tracked_limit)) {
+			tracked_limit = avr->run_cycle_limit;
+			avr->batch_tracked_limit = tracked_limit;
+			batch_end = start_cycle + tracked_limit;
+			if (batch_end < start_cycle)
+				batch_end = UINT64_MAX - 1;
+			avr->batch_end_cycle = batch_end;
+		}
+
+		if (avr->cycle >= batch_end)
+			return avr->pc;
+
+		if (unlikely(avr->pc >= avr->flashend)) {
+			crash(avr);
+			return 0;
+		}
+
+		raw_rem = _avr_batch_slice_cycles(avr, batch_end);
+		if (unlikely(raw_rem > (1ULL << 60)))
+			raw_rem = (1ULL << 60);
+		avr->run_cycle_count = raw_rem;
+		rem = (int64_t)raw_rem;
+		end_cycle = avr->cycle + raw_rem;
+		ip = base + (avr->pc >> 1);
+		goto jit_reenter;
+	}
+
+#undef FAST_SP_NOW
 #undef FAST_RAM_READ_OK
 #undef FAST_RAM_WRITE_OK
 #undef FAST_SP_PUSH2_OK
@@ -1831,6 +1941,19 @@ op_oob:
 #undef DISPATCH_SKIP_RJMP_NOT_TAKEN
 #undef SYNC_BEFORE_CALL
 #undef DISPATCH_AFTER_CALL
+}
+
+avr_flashaddr_t
+avr_run_one(avr_t * avr)
+{
+	return _avr_run_fast(avr, 0, 0, 0);
+}
+
+void
+avr_core_run_batch(avr_t * avr, avr_cycle_count_t batch_end,
+				   avr_cycle_count_t tracked_limit)
+{
+	avr->pc = _avr_run_fast(avr, 1, batch_end, tracked_limit);
 }
 
 #endif /* SIMAVR_USE_THREADED_CORE */

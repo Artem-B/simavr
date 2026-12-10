@@ -483,6 +483,11 @@ typedef struct avr_t {
 	void *				bin_trace;			// optional binary instruction trace (sim_trace)
 	void *				binlog;				// optional structured binary AVR_LOG (sim_log)
 	void *				irq_watchers;		// internal IRQ hook-change watcher list (sim_irq)
+	avr_cycle_count_t	next_timer_cycle;	// earliest pending cycle timer (UINT64_MAX when empty)
+	avr_cycle_count_t	batch_end_cycle;	// outer batch deadline (0 when not in a batch)
+	avr_cycle_count_t	batch_tracked_limit;// tracked run_cycle_limit for active batch (0 if fixed budget)
+	uint32_t			cycle_timer_count;	// active entries in cycle_timers.timer_slots[]
+	uint8_t				cycle_timer_reserved; // popped periodic timer slot(s) reserved during callback
 } avr_t;
 
 /* See AVR_LOG_ENABLED() above. */
@@ -550,6 +555,16 @@ avr_irq_t *avr_get_memory_irq(
 int
 avr_run(
 		avr_t * avr);
+/*
+ * Run up to 'cycles' cycles across timers and interrupts in a tight batch loop.
+ * A sleeping core still advances to the next timer regardless of 'cycles'.
+ * When GDB, instruction tracing, or a custom avr->run callback is active,
+ * 'cycles' is ignored and a single avr_run() step is performed instead.
+ */
+int
+avr_run_cycles(
+		avr_t * avr,
+		avr_cycle_count_t cycles);
 // finish any pending operations
 void
 avr_terminate(
@@ -644,6 +659,16 @@ _avr_core_watch_read_inline(
 	_avr_core_watch_write_inline((avr), (addr), (v))
 #define avr_core_watch_read(avr, addr) \
 	_avr_core_watch_read_inline((avr), (addr))
+
+static inline int
+_avr_has_pending_interrupts_inline(
+		const struct avr_t * avr)
+{
+	return avr->interrupts.pending.read != avr->interrupts.pending.write;
+}
+
+#define avr_has_pending_interrupts(avr) \
+	_avr_has_pending_interrupts_inline((avr))
 #endif /* SIMAVR_INTERNAL */
 
 // called when the core has detected a crash somehow.

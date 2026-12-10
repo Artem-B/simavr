@@ -60,6 +60,8 @@ avr_flashaddr_t avr_run_one(avr_t * avr);
 void avr_core_invalidate_decode_cache(avr_t * avr);
 
 #if SIMAVR_USE_THREADED_CORE
+void avr_core_run_batch(avr_t * avr, avr_cycle_count_t batch_end,
+						avr_cycle_count_t tracked_limit);
 #if CONFIG_SIMAVR_TRACE
 avr_flashaddr_t avr_run_one_trace(avr_t * avr);
 #endif
@@ -69,6 +71,7 @@ void _avr_set_ram_slow(avr_t * avr, uint16_t addr, uint8_t v);
 void _avr_invalid_opcode(avr_t * avr);
 avr_flashaddr_t _avr_pop_addr(avr_t * avr);
 void crash(avr_t * avr);
+void _avr_gracefully_quit(avr_t * avr, const char * reason);
 #endif
 
 /*
@@ -175,6 +178,23 @@ static inline void avr_sreg_set(avr_t * avr, uint8_t flag, uint8_t ival)
  * Apparently it's used by some code to simulate soft reset?
  */
 #define AVR_OVERFLOW_OPCODE 0xf1f1
+
+/*
+ * Compute remaining cycles for the next batch slice up to min(batch_end,
+ * next_timer_cycle), clamped to >= 1 (or 1 when an interrupt is pending/delayed).
+ */
+static inline avr_cycle_count_t
+_avr_batch_slice_cycles(
+		const avr_t * avr,
+		avr_cycle_count_t batch_end)
+{
+	if (unlikely(avr->interrupt_state != 0))
+		return 1;
+	avr_cycle_count_t target = batch_end;
+	if (avr->next_timer_cycle < target)
+		target = avr->next_timer_cycle;
+	return (target > avr->cycle) ? (target - avr->cycle) : 1;
+}
 
 /*
  * Executing "RJMP .-2", which is how avr-libc's exit() hangs the CPU.

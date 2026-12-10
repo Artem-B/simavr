@@ -446,8 +446,8 @@ avr_callback_sleep_gdb(
 		;
 }
 
-static void
-gracefully_quit(
+void
+_avr_gracefully_quit(
 		avr_t * avr,
 		const char * reason)
 {
@@ -484,13 +484,13 @@ avr_callback_run_gdb(
 	avr_cycle_count_t sleep = avr_cycle_timer_process(avr);
 
 	if (avr->state == cpu_Running && JMP_TO_SELF(avr) && !avr->sreg[S_I]) {
-		gracefully_quit(avr, "rjmp .-2 with interrupts off");
+		_avr_gracefully_quit(avr, "rjmp .-2 with interrupts off");
 		return;
 	}
 
 	if (avr->state == cpu_Sleeping) {
 		if (!avr->sreg[S_I]) {
-			gracefully_quit(avr, "sleeping with interrupts off");
+			_avr_gracefully_quit(avr, "sleeping with interrupts off");
 			return;
 		}
 		/*
@@ -529,8 +529,8 @@ avr_callback_sleep_raw(
 	return;
 }
 
-void
-avr_callback_run_raw(
+static void
+_avr_callback_run_raw_single(
 		avr_t * avr)
 {
 	if (avr->state == cpu_Running) {
@@ -546,13 +546,13 @@ avr_callback_run_raw(
 	avr_cycle_count_t sleep = avr_cycle_timer_process(avr);
 
 	if (avr->state == cpu_Running && JMP_TO_SELF(avr) && !avr->sreg[S_I]) {
-		gracefully_quit(avr, "rjmp .-2 with interrupts off");
+		_avr_gracefully_quit(avr, "rjmp .-2 with interrupts off");
 		return;
 	}
 
 	if (avr->state == cpu_Sleeping) {
 		if (!avr->sreg[S_I]) {
-			gracefully_quit(avr, "sleeping with interrupts off");
+			_avr_gracefully_quit(avr, "sleeping with interrupts off");
 			return;
 		}
 		if (avr->sleep) // Do something, possibly simulated real-time sleep.
@@ -571,12 +571,182 @@ avr_callback_run_raw(
 	}
 }
 
+#if !SIMAVR_USE_THREADED_CORE
+static void
+_avr_run_batch_orig(
+		avr_t * avr,
+		avr_cycle_count_t batch_end,
+		avr_cycle_count_t tracked_limit)
+{
+	avr_cycle_count_t start_cycle = avr->cycle;
+
+	for (;;) {
+		avr->run_cycle_count = _avr_batch_slice_cycles(avr, batch_end);
+
+		avr->pc = avr_run_one(avr);
+#if CONFIG_SIMAVR_TRACE
+		if (unlikely(avr->trace))
+			avr_dump_state(avr);
+#endif
+
+		avr_cycle_count_t prev_cycle = avr->cycle;
+		if (avr->cycle >= avr->next_timer_cycle)
+			avr_cycle_timer_process(avr);
+		if (unlikely(avr->batch_end_cycle == 0 || avr->cycle < prev_cycle))
+			return;
+
+		if (unlikely(!avr->sreg[S_I] && avr->state == cpu_Running &&
+					 avr->pc <= avr->flashend && JMP_TO_SELF(avr))) {
+			_avr_gracefully_quit(avr, "rjmp .-2 with interrupts off");
+			return;
+		}
+
+		if (unlikely(avr->state != cpu_Running))
+			return;
+
+		if (avr->interrupt_state) {
+			if (unlikely(avr->interrupt_state < 0)) {
+				if (likely(avr->sreg[S_I])) {
+					if (++avr->interrupt_state == 0)
+						avr->interrupt_state = (int8_t)avr_has_pending_interrupts(avr);
+				}
+			} else if (likely(avr->sreg[S_I])) {
+				avr_service_interrupts(avr);
+			}
+		}
+
+		if (unlikely(avr->state != cpu_Running || avr->gdb != NULL ||
+#if CONFIG_SIMAVR_TRACE
+					 avr->trace ||
+#endif
+					 avr->run_cycle_limit <= 1))
+			return;
+
+		if (unlikely(tracked_limit && avr->run_cycle_limit != tracked_limit)) {
+			tracked_limit = avr->run_cycle_limit;
+			avr->batch_tracked_limit = tracked_limit;
+			batch_end = start_cycle + tracked_limit;
+			if (batch_end < start_cycle)
+				batch_end = UINT64_MAX - 1;
+			avr->batch_end_cycle = batch_end;
+		}
+
+		if (avr->cycle >= batch_end)
+			return;
+	}
+}
+#endif /* !SIMAVR_USE_THREADED_CORE */
+
+static void
+_avr_run_batch(
+		avr_t * avr,
+		avr_cycle_count_t budget,
+		avr_cycle_count_t tracked_limit)
+{
+	avr_cycle_count_t batch_end = avr->cycle + budget;
+	if (unlikely(batch_end < avr->cycle))
+		batch_end = UINT64_MAX - 1;
+	avr->batch_end_cycle = batch_end;
+	avr->batch_tracked_limit = tracked_limit;
+
+#if SIMAVR_USE_THREADED_CORE
+	avr_core_run_batch(avr, batch_end, tracked_limit);
+#else
+	_avr_run_batch_orig(avr, batch_end, tracked_limit);
+#endif
+
+	int was_reset = (avr->batch_end_cycle == 0);
+	avr->batch_end_cycle = 0;
+	avr->batch_tracked_limit = 0;
+	if (unlikely(was_reset || avr->state == cpu_Done))
+		return;
+
+	if (unlikely(avr->state == cpu_Sleeping)) {
+		if (!avr->sreg[S_I]) {
+			_avr_gracefully_quit(avr, "sleeping with interrupts off");
+			return;
+		}
+		avr_cycle_count_t sleep = avr_cycle_timer_process(avr);
+		if (avr->state == cpu_Sleeping) {
+			if (avr->sleep)
+				avr->sleep(avr, sleep);
+			avr->cycle += 1 + sleep;
+		}
+		if (avr->state == cpu_Running || avr->state == cpu_Sleeping) {
+			if (avr->interrupt_state)
+				avr_service_interrupts(avr);
+		}
+		return;
+	}
+
+	avr_cycle_timer_update_run_cycles(avr);
+}
+
+void
+avr_callback_run_raw(
+		avr_t * avr)
+{
+	if (likely(avr->run_cycle_limit > 1 &&
+			   avr->state == cpu_Running &&
+			   avr->gdb == NULL
+#if CONFIG_SIMAVR_TRACE
+			   && !avr->trace
+#endif
+			   )) {
+		_avr_run_batch(avr, avr->run_cycle_limit, avr->run_cycle_limit);
+		return;
+	}
+	_avr_callback_run_raw_single(avr);
+}
+
 
 int
 avr_run(
 		avr_t * avr)
 {
 	avr->run(avr);
+	return avr->state;
+}
+
+int
+avr_run_cycles(
+		avr_t * avr,
+		avr_cycle_count_t cycles)
+{
+	if (unlikely(cycles == 0))
+		return avr->state;
+	if (unlikely(avr->gdb != NULL ||
+#if CONFIG_SIMAVR_TRACE
+				 avr->trace ||
+#endif
+				 avr->run != avr_callback_run_raw))
+		return avr_run(avr);
+	if (unlikely(avr->state == cpu_Sleeping)) {
+		_avr_callback_run_raw_single(avr);
+		return avr->state;
+	}
+	if (unlikely(avr->state != cpu_Running))
+		return avr->state;
+	if (unlikely(cycles == 1)) {
+		avr_cycle_count_t saved_limit = avr->run_cycle_limit;
+		avr->run_cycle_limit = 1;
+		avr->run_cycle_count = 1;
+		_avr_callback_run_raw_single(avr);
+		if (avr->run_cycle_limit == 1 && avr->gdb == NULL)
+			avr->run_cycle_limit = saved_limit;
+		if (avr->gdb == NULL)
+			avr_cycle_timer_update_run_cycles(avr);
+		return avr->state;
+	}
+	avr_cycle_count_t saved_limit = avr->run_cycle_limit;
+	int raised_limit = (saved_limit < cycles);
+	if (raised_limit)
+		avr->run_cycle_limit = cycles;
+	_avr_run_batch(avr, cycles, 0);
+	if (raised_limit && avr->run_cycle_limit == cycles && avr->gdb == NULL) {
+		avr->run_cycle_limit = saved_limit;
+		avr_cycle_timer_update_run_cycles(avr);
+	}
 	return avr->state;
 }
 

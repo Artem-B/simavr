@@ -494,7 +494,29 @@ static inline uint8_t _avr_pop8(avr_t * avr)
 
 int _avr_push_addr(avr_t * avr, avr_flashaddr_t addr)
 {
-	uint16_t sp = _avr_sp_get(avr);
+	uint8_t * data = avr->data;
+	uint16_t sp = data[R_SPL] | ((uint16_t)data[R_SPH] << 8);
+#if !AVR_STACK_WATCH
+	if (likely(avr->address_size == 2 && !avr->gdb && !avr->sram_tracepoint_count &&
+#if CONFIG_SIMAVR_TRACE
+			   !avr->trace &&
+#endif
+			   sp > avr->ioend + 1 && sp <= avr->ramend &&
+			   (sp > MAX_IOs + 32 ||
+				(sp < MAX_IOs + 32 &&
+				 !avr->io[AVR_DATA_TO_IO(sp)].irq &&
+				 !avr->io[AVR_DATA_TO_IO(sp - 1)].irq)) &&
+			   !avr->io[AVR_DATA_TO_IO(R_SPL)].w.c && !avr->io[AVR_DATA_TO_IO(R_SPL)].irq &&
+			   !avr->io[AVR_DATA_TO_IO(R_SPH)].w.c && !avr->io[AVR_DATA_TO_IO(R_SPH)].irq)) {
+		uint16_t word_pc = (uint16_t)(addr >> 1);
+		data[sp] = (uint8_t)word_pc;
+		data[sp - 1] = (uint8_t)(word_pc >> 8);
+		sp -= 2;
+		data[R_SPL] = (uint8_t)sp;
+		data[R_SPH] = (uint8_t)(sp >> 8);
+		return 2;
+	}
+#endif
 	addr >>= 1;
 	for (int i = 0; i < avr->address_size; i++, addr >>= 8, sp--) {
 		_avr_set_ram(avr, sp, addr);
@@ -505,7 +527,27 @@ int _avr_push_addr(avr_t * avr, avr_flashaddr_t addr)
 
 avr_flashaddr_t _avr_pop_addr(avr_t * avr)
 {
-	uint16_t sp = _avr_sp_get(avr) + 1;
+	uint8_t * data = avr->data;
+	uint16_t sp = (uint16_t)((data[R_SPL] | ((uint16_t)data[R_SPH] << 8)) + 1);
+#if !AVR_STACK_WATCH
+	if (likely(avr->address_size == 2 && !avr->gdb && !avr->sram_tracepoint_count &&
+#if CONFIG_SIMAVR_TRACE
+			   !avr->trace &&
+#endif
+			   sp > avr->ioend && sp < avr->ramend &&
+			   (sp >= MAX_IOs + 32 ||
+				(sp + 1 < MAX_IOs + 32 &&
+				 !avr->io[AVR_DATA_TO_IO(sp)].r.c &&
+				 !avr->io[AVR_DATA_TO_IO(sp + 1)].r.c)) &&
+			   !avr->io[AVR_DATA_TO_IO(R_SPL)].w.c && !avr->io[AVR_DATA_TO_IO(R_SPL)].irq &&
+			   !avr->io[AVR_DATA_TO_IO(R_SPH)].w.c && !avr->io[AVR_DATA_TO_IO(R_SPH)].irq)) {
+		avr_flashaddr_t res = (((avr_flashaddr_t)data[sp] << 8) | data[sp + 1]) << 1;
+		sp++;
+		data[R_SPL] = (uint8_t)sp;
+		data[R_SPH] = (uint8_t)(sp >> 8);
+		return res;
+	}
+#endif
 	avr_flashaddr_t res = 0;
 	for (int i = 0; i < avr->address_size; i++, sp++) {
 		res = (res << 8) | _avr_get_ram(avr, sp);
@@ -1773,7 +1815,11 @@ run_one_again:
 
 	if ((avr->state == cpu_Running) &&
 		(avr->run_cycle_count > cycle) &&
-		(avr->interrupt_state == 0)
+		(avr->interrupt_state == 0) &&
+		(!avr->batch_end_cycle ||
+		 (avr->batch_tracked_limit
+			? avr->run_cycle_limit == avr->batch_tracked_limit
+			: avr->run_cycle_limit > 1))
 #if SIMAVR_USE_THREADED_CORE && CONFIG_SIMAVR_TRACE
 		&& avr->trace
 #endif

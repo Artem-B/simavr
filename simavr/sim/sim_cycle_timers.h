@@ -118,6 +118,9 @@ avr_cycle_count_t
 avr_cycle_timer_process(
 		struct avr_t * avr);
 void
+avr_cycle_timer_update_run_cycles(
+		struct avr_t * avr);
+void
 avr_cycle_timer_reset(
 		struct avr_t * avr);
 

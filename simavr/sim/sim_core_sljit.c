@@ -1651,12 +1651,19 @@ static inline sljit_sw avr_jit_io_finish(avr_t * avr, avr_cycle_count_t cur,
 	avr_jit_state_t * jit = (avr_jit_state_t *)avr->jit_state;
 	if (unlikely(avr->state != cpu_Running || avr->interrupt_state != 0 ||
 				 (avr->sreg[S_I] && avr_has_pending_interrupts(avr)) ||
+				 avr->cycle != cur ||
+				 (avr->batch_end_cycle &&
+				  (avr->batch_tracked_limit
+					   ? avr->run_cycle_limit != avr->batch_tracked_limit
+					   : avr->run_cycle_limit <= 1)) ||
 #if CONFIG_SIMAVR_TRACE
 				 avr->trace ||
 #endif
 				 avr->bin_trace != NULL ||
+				 avr->sram_tracepoint_count != 0 ||
+				 avr->gdb != NULL ||
 				 (jit && jit->pending_invalidate))) {
-		avr->jit_end_cycle = cur + insn_cyc;
+		avr->jit_end_cycle = avr->cycle + insn_cyc;
 		if (jit)
 			jit->deadline_changed = 1;
 		return 0;
@@ -1670,7 +1677,7 @@ static inline sljit_sw avr_jit_io_finish(avr_t * avr, avr_cycle_count_t cur,
 		if (new_rem > 0x3fffffffLL)
 			new_rem = 0x3fffffffLL;
 #endif
-		avr->jit_end_cycle = cur + (avr_cycle_count_t)new_rem;
+		avr->jit_end_cycle = avr->cycle + (avr_cycle_count_t)new_rem;
 		if (jit)
 			jit->deadline_changed = 1;
 		return (sljit_sw)(new_rem - (int64_t)insn_cyc);

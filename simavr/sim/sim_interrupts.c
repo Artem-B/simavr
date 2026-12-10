@@ -2,6 +2,7 @@
 	sim_interrupts.c
 
 	Copyright 2008-2012 Michel Pollet <buserror@gmail.com>
+	Copyright 2026 Artem Belevich <artemb@gmail.com>
 
  	This file is part of simavr.
 
@@ -83,8 +84,9 @@ avr_register_vector(
 			vector->vector);
 }
 
+/* Exported library symbol (ABI); internal callers use the inline macro in sim_avr.h */
 int
-avr_has_pending_interrupts(
+(avr_has_pending_interrupts)(
 		avr_t * avr)
 {
 	avr_int_table_p table = &avr->interrupts;
@@ -115,7 +117,7 @@ avr_raise_interrupt(
 	if (!vector || !vector->vector)
 		return 0;
 
-	if (vector->trace)
+	if (unlikely(vector->trace))
 		printf("IRQ%d raising (enabled %d)\n",
 			vector->vector, avr_regbit_get(avr, vector->enable));
 
@@ -131,18 +133,17 @@ avr_raise_interrupt(
 				vector->vector, !!avr->sreg[S_I], avr_regbit_get(avr, vector->enable),
 				(long long int)avr->cycle, avr->pc);
 
-        return 0;
+		return 0;
 	}
 
+	avr_int_table_p table = &avr->interrupts;
 	avr_raise_irq(vector->irq + AVR_INT_IRQ_PENDING, 1);
-	avr_raise_irq(avr->interrupts.irq + AVR_INT_IRQ_PENDING, vector->vector);
+	avr_raise_irq(table->irq + AVR_INT_IRQ_PENDING, vector->vector);
 
 	// If the interrupt is enabled, attempt to wake the core
 	if (avr_regbit_get(avr, vector->enable)) {
 		// Mark the interrupt as pending
 		vector->pending = 1;
-
-		avr_int_table_p table = &avr->interrupts;
 
 		avr_int_pending_write(&table->pending, vector);
 
@@ -159,6 +160,27 @@ avr_raise_interrupt(
 	return 1;
 }
 
+static inline void
+_avr_clear_sticky_interrupt_inline(
+		avr_t * avr,
+		avr_int_vector_t * vector)
+{
+	if (unlikely(vector->trace))
+		printf("IRQ%d cleared\n", vector->vector);
+
+	if (vector->pending) {
+		avr_int_table_p table = &avr->interrupts;
+		vector->pending = 0;
+		avr_raise_irq(vector->irq + AVR_INT_IRQ_PENDING, 0);
+		int has_p = !avr_int_pending_isempty(&table->pending);
+		avr_raise_irq_float(table->irq + AVR_INT_IRQ_PENDING,
+				has_p ? table->pending.buffer[table->pending.read]->vector : 0,
+				has_p);
+	}
+	if (vector->raised.reg)
+		avr_regbit_clear(avr, vector->raised);
+}
+
 void
 avr_clear_sticky_interrupt(
 		avr_t * avr,
@@ -166,20 +188,7 @@ avr_clear_sticky_interrupt(
 {
 	if (!vector)
 		return;
-	if (vector->trace)
-		printf("IRQ%d cleared\n", vector->vector);
-
-	if (vector->pending) {
-		vector->pending = 0;
-		avr_raise_irq(vector->irq + AVR_INT_IRQ_PENDING, 0);
-		int has_p = !avr_int_pending_isempty(&avr->interrupts.pending);
-		avr_raise_irq_float(avr->interrupts.irq + AVR_INT_IRQ_PENDING,
-				has_p ? avr_int_pending_read_at(
-						&avr->interrupts.pending, 0)->vector : 0,
-				has_p);
-	}
-	if (vector->raised.reg)
-		avr_regbit_clear(avr, vector->raised);
+	_avr_clear_sticky_interrupt_inline(avr, vector);
 }
 
 void
@@ -188,7 +197,7 @@ avr_clear_interrupt(
 		avr_int_vector_t * vector)
 {
 	if (vector && !vector->raise_sticky)
-		avr_clear_sticky_interrupt(avr, vector);
+		_avr_clear_sticky_interrupt_inline(avr, vector);
 }
 
 avr_irq_t *
@@ -228,25 +237,27 @@ void
 avr_service_interrupts(
 		avr_t * avr)
 {
-	int cnt, mini;
-
 	if (!avr->sreg[S_I] || !avr->interrupt_state)
 		return;
 
 	if (avr->interrupt_state < 0) {
 		avr->interrupt_state++;
 		if (avr->interrupt_state == 0)
-			avr->interrupt_state = avr_has_pending_interrupts(avr);
+			avr->interrupt_state = !avr_int_pending_isempty(&avr->interrupts.pending);
 		return;
 	}
 
 	avr_int_table_p table = &avr->interrupts;
 
-another:
+another: {
 	// how many are pending...
-	cnt = avr_int_pending_get_read_size(&table->pending);
+	int cnt = avr_int_pending_get_read_size(&table->pending);
+	if (cnt == 0) {
+		avr->interrupt_state = 0;
+		return;
+	}
 	// locate the highest priority one
-	mini = 0;
+	int mini = 0;
 	if (unlikely(cnt > 1)) {
 		int min = 0xff;
 		for (int ii = 0; ii < cnt; ii++) {
@@ -268,16 +279,12 @@ another:
 		 * the front vector to the active position so that it can be serviced
 		 * in a following iteration.
 		 */
-
 		avr_int_vector_p fifo_front = avr_int_pending_read(&table->pending);
-		if (unlikely(mini && fifo_front->vector != vector->vector)) {
-			uint32_t ix;
-
+		if (mini && fifo_front->vector != vector->vector) {
 			/* The read into fifo_front above has incremented pending.read,
 			 * so now mini points 1 beyond the desired destination.
 			 */
-
-			ix = (table->pending.read + mini - 1) % avr_int_pending_fifo_size;
+			uint32_t ix = (table->pending.read + mini - 1) & (avr_int_pending_fifo_size - 1);
 			table->pending.buffer[ix] = fifo_front;
 		}
 	}
@@ -286,16 +293,17 @@ another:
 	// could also have been disabled, or cleared
 	if (!avr_regbit_get(avr, vector->enable) || !vector->pending) {
 		vector->pending = 0;
-		avr->interrupt_state = avr_has_pending_interrupts(avr);
+		avr->interrupt_state = !avr_int_pending_isempty(&table->pending);
 		if (avr->interrupt_state)
 			goto another;
 	} else {
-		if (vector->trace)
+		if (unlikely(vector->trace))
 			printf("IRQ%d calling\n", vector->vector);
 		_avr_push_addr(avr, avr->pc);
-		avr_sreg_set(avr, S_I, 0);
+		avr->sreg[S_I] = 0;
+		avr->interrupt_state = 0;
 		avr->pc = vector->vector * avr->vector_size;
-		if (avr_regbit_get(avr, avr->ivsel))
+		if (avr->ivsel.reg && avr_regbit_get(avr, avr->ivsel))
 			avr->pc += avr->boot_start;
 
 		avr_raise_irq(vector->irq + AVR_INT_IRQ_RUNNING, 1);
@@ -305,7 +313,8 @@ another:
 		} else {
 			table->running[table->running_ptr++] = vector;
 		}
-		avr_clear_interrupt(avr, vector);
+		if (!vector->raise_sticky)
+			_avr_clear_sticky_interrupt_inline(avr, vector);
 	}
 }
-
+}

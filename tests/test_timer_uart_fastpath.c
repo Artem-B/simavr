@@ -15,6 +15,8 @@
 	- fast PWM and phase correct PWM outputs, OCR and TCNT updates;
 	- shift based 16-bit TCNT1 reads for every prescaler, and an OCR1A
 	  (non-TOP) update that keeps the counter phase;
+	- quiet non-PWM OCR fast path (unarmed quiet updates stay lazy, armed
+	  or non-quiet or PWM OCR updates still cancel/re-arm/re-raise);
 	- a running core with no cycle timer batches up to run_cycle_limit;
 	- "cli; rjmp .-2" ends a batch: the run quits after one iteration;
 	- AVR_UART_FLAG_POLL_SLEEP is opt-in.
@@ -61,7 +63,7 @@
 enum {
 	TIFR0 = 0x35, TIFR1 = 0x36,
 	TCCR0A = 0x44, TCCR0B = 0x45, TCNT0 = 0x46, OCR0A = 0x47, OCR0B = 0x48,
-	TIMSK0 = 0x6e,
+	TIMSK0 = 0x6e, TIMSK1 = 0x6f,
 	TCCR1A = 0x80, TCCR1B = 0x81, TCNT1L = 0x84, TCNT1H = 0x85,
 	ICR1L = 0x86, ICR1H = 0x87, OCR1AL = 0x88, OCR1AH = 0x89,
 	UCSR0A = 0xc0, UCSR0B = 0xc1,
@@ -1227,6 +1229,232 @@ test_ocr_write_on_other_match(void)
 	avr_terminate(avr);
 }
 
+/* Batch forward in 10k-cycle steps until within 10k cycles of target, then
+ * return to single-cycle stepping. */
+static void
+batch_to(avr_t * avr, avr_cycle_count_t target)
+{
+	avr->run_cycle_limit = 10000;
+	while (avr->cycle + 10000 < target)
+		step(avr);
+	avr->run_cycle_limit = 1;
+	avr->run_cycle_count = 1;
+}
+
+/*
+ * Quiet non-PWM OCR updates while unarmed and lazy:
+ * - writing OCR1A in Normal mode with TOV1/OCF1A already set, TIMSK1 == 0,
+ *   TCCR1A == 0 leaves timer1 lazy (no cycle timer scheduled, tov_base
+ *   untouched); clearing OCF1A (TIFR1) or enabling OCIE1A (TIMSK1) re-arms
+ *   at the new OCR1A and fires on the exact cycle;
+ * - quietly transitioning OCR1A < TOP -> == TOP -> < TOP (including A->B->A
+ *   back to the original value) while TOV1 is lazy, then clearing OCF1A;
+ * - armed-but-quiet OCR write cancels its stale slot; unarmed non-quiet
+ *   OCR == TOP -> < TOP write arms immediately in the current period;
+ * - Fast PWM OCR update on a quiet unarmed comparator (OCR0B with COM0B == 0)
+ *   still runs comp_on_tov for ahead comparators and applies the new OCR0B.
+ */
+static void
+test_quiet_ocr_fastpath(void)
+{
+	// 1. Quiet OCR1A update in Normal mode, then W1C OCF1A
+	avr_t * avr = make_avr(NULL, 0);
+	avr_timer_t * t1 = get_timer(avr, '1');
+
+	io_write(avr, OCR1AH, 0x00);
+	io_write(avr, OCR1AL, 0x40);
+	skip_cycle0(avr);
+	io_write(avr, TCCR1B, 1);	// Normal mode, /1, TOP = 0xffff
+	avr_cycle_count_t s = avr->cycle;
+	expect_flag(avr, "quiet OCR1A init OCF1A", TIFR1, OCFA, s + 0x41);
+	batch_to(avr, s + 65536 - 20);
+	expect_flag(avr, "quiet OCR1A init TOV1", TIFR1, TOV, s + 65536);
+	if (!t1->tov_lazy || slots_of(avr, t1, NULL) || (t1->comp_armed & 1))
+		fail("quiet OCR1A: timer1 not lazy after initial latches");
+
+	// Batch across two lazy periods so tov_base lags behind
+	batch_to(avr, s + 3 * 65536 + 10100);
+	avr_cycle_count_t old_base = t1->tov_base;
+	avr_cycle_count_t base = s + ((avr->cycle - s) / 65536) * 65536;
+	if (old_base == base)
+		fail("quiet OCR1A: expected lagging tov_base before quiet OCR write");
+
+	// Quiet OCR1A update: must keep timer lazy and avoid syncing tov_base
+	io_write(avr, OCR1AH, 0x01);
+	io_write(avr, OCR1AL, 0x20);
+	if (!t1->tov_lazy || slots_of(avr, t1, NULL) || (t1->comp_armed & 1))
+		fail("quiet OCR1A: update woke timer1");
+	if (t1->tov_base != old_base)
+		fail("quiet OCR1A: quiet early return synced tov_base");
+	check_tcnt1(avr, s, 0);
+
+	// W1C OCF1A re-arms at the new OCR1A (0x0120 -> match at +0x0121)
+	avr_cycle_count_t m = base + 0x0121;
+	if (m <= avr->cycle)
+		m += 65536;
+	io_write(avr, TIFR1, OCFA);
+	if (!t1->tov_lazy || slots_of(avr, t1, NULL) != 1 || !has_slot_at(avr, t1, m))
+		fail("quiet OCR1A: W1C OCF1A did not arm at %" PRI_avr_cycle_count, m);
+	batch_to(avr, m - 20);
+	expect_flag(avr, "OCF1A after quiet OCR1A update", TIFR1, OCFA, m);
+	check_tcnt1(avr, s, 0);
+	if (!t1->tov_lazy || slots_of(avr, t1, NULL))
+		fail("quiet OCR1A: timer1 not lazy again after OCF1A latched");
+
+	// 2. Quiet OCR1A update, then enable OCIE1A (TIMSK1)
+	avr_cycle_count_t b2 = s + ((avr->cycle - s) / 65536) * 65536;
+	uint16_t next_ocr = (uint16_t)(avr->cycle - b2 + 120);
+	avr_cycle_count_t m2 = b2 + next_ocr + 1;
+	io_write(avr, OCR1AH, next_ocr >> 8);
+	io_write(avr, OCR1AL, next_ocr & 0xff);
+	if (!t1->tov_lazy || slots_of(avr, t1, NULL) || (t1->comp_armed & 1))
+		fail("quiet OCR1A (OCIE1A): update woke timer1");
+	isr_cycle = 0;
+	avr_irq_register_notify(t1->comp[AVR_TIMER_COMPA].interrupt.irq + AVR_INT_IRQ_RUNNING,
+			running_cb, avr);
+	avr->sreg[S_I] = 1;
+	io_write(avr, TIMSK1, OCFA);	// OCIE1A
+	if (slots_of(avr, t1, NULL) != 1 || !has_slot_at(avr, t1, m2))
+		fail("quiet OCR1A: TIMSK1 OCIE1A did not arm at %" PRI_avr_cycle_count, m2);
+	while (!isr_cycle && avr->cycle < m2 + 10)
+		step(avr);
+	if (isr_cycle < m2 || isr_cycle > m2 + 5)
+		fail("quiet OCR1A: TIMER1_COMPA entered at %" PRI_avr_cycle_count
+				", match at %" PRI_avr_cycle_count, isr_cycle, m2);
+	avr_terminate(avr);
+
+	// 3. Quiet OCR1A < TOP -> == TOP -> < TOP (and A->B->A cache update) while lazy
+	avr = make_avr(NULL, 0);
+	t1 = get_timer(avr, '1');
+	avr->data[TIFR1] = TOV | OCFA | OCFB;
+	io_write(avr, OCR1AH, 0x00);
+	io_write(avr, OCR1AL, 0x40);
+	skip_cycle0(avr);
+	io_write(avr, TCCR1B, 1);	// Normal mode, /1, TOP = 0xffff
+	s = avr->cycle;
+	if (!t1->tov_lazy || slots_of(avr, t1, NULL))
+		fail("quiet OCR1A TOP: timer1 not lazy from start");
+
+	// Advance two periods while lazy, then quietly raise OCR1A to TOP (0xffff)
+	batch_to(avr, s + 2 * 65536 + 10100);
+	old_base = t1->tov_base;
+	io_write(avr, OCR1AH, 0xff);
+	io_write(avr, OCR1AL, 0xff);
+	if (!t1->tov_lazy || slots_of(avr, t1, NULL) || (t1->comp_armed & 1) ||
+			t1->tov_base != old_base)
+		fail("quiet OCR1A = TOP: update woke lazy timer1");
+
+	// W1C OCF1A must now wake TOV1 to fire the TOP match at the next overflow
+	avr_cycle_count_t b_top = next_boundary(s, avr->cycle, 65536);
+	io_write(avr, TIFR1, OCFA);
+	if (t1->tov_lazy || slots_of(avr, t1, NULL) != 1 || !has_slot_at(avr, t1, b_top))
+		fail("quiet OCR1A = TOP: W1C OCF1A did not wake TOV1 at %"
+				PRI_avr_cycle_count, b_top);
+	batch_to(avr, b_top - 20);
+	expect_flag(avr, "OCF1A at TOP after quiet OCR1A=TOP", TIFR1, OCFA, b_top);
+	if (!t1->tov_lazy || slots_of(avr, t1, NULL))
+		fail("quiet OCR1A = TOP: timer1 not lazy again after TOP match");
+
+	// Quietly lower OCR1A back below TOP while lazy, then A -> B -> A round-trip
+	batch_to(avr, b_top + 2 * 65536 + 10050);
+	old_base = t1->tov_base;
+	io_write(avr, OCR1AH, 0x00);
+	io_write(avr, OCR1AL, 0x80);
+	io_write(avr, OCR1AH, 0x02);
+	io_write(avr, OCR1AL, 0x00);
+	io_write(avr, OCR1AH, 0x00);
+	io_write(avr, OCR1AL, 0x80);	// back to 0x0080: kills missing comp_ocr update
+	if (!t1->tov_lazy || slots_of(avr, t1, NULL) || (t1->comp_armed & 1) ||
+			t1->tov_base != old_base)
+		fail("quiet OCR1A A->B->A: update woke lazy timer1");
+	base = s + ((avr->cycle - s) / 65536) * 65536;
+	avr_cycle_count_t m_rt = base + 0x81;
+	if (m_rt <= avr->cycle)
+		m_rt += 65536;
+	io_write(avr, TIFR1, OCFA);
+	if (!t1->tov_lazy || slots_of(avr, t1, NULL) != 1 || !has_slot_at(avr, t1, m_rt))
+		fail("quiet OCR1A A->B->A: W1C OCF1A did not arm at %" PRI_avr_cycle_count, m_rt);
+	batch_to(avr, m_rt - 20);
+	expect_flag(avr, "OCF1A after quiet OCR1A A->B->A", TIFR1, OCFA, m_rt);
+	avr_terminate(avr);
+
+	// 4. Guard checks: armed-but-quiet must cancel stale slot; unarmed non-quiet
+	//    OCR == TOP -> < TOP must arm in the current period.
+	avr = make_avr(NULL, 0);
+	t1 = get_timer(avr, '1');
+	avr->data[TIFR1] = TOV | OCFA | OCFB;
+	io_write(avr, OCR1AH, 0x00);
+	io_write(avr, OCR1AL, 0x40);
+	skip_cycle0(avr);
+	io_write(avr, TCCR1B, 1);
+	s = avr->cycle;
+	io_write(avr, TCCR1A, 0x40);	// COM1A=toggle -> arms compA at s + 0x41
+	if (!(t1->comp_armed & 1) || !has_slot_at(avr, t1, s + 0x41))
+		fail("armed-but-quiet: compA not armed");
+	io_write(avr, TCCR1A, 0x00);	// quiet now, but stale slot still armed
+	io_write(avr, OCR1AH, 0x01);
+	io_write(avr, OCR1AL, 0x00);	// must cancel stale slot, not take early return
+	if ((t1->comp_armed & 1) || has_slot_at(avr, t1, s + 0x41))
+		fail("armed-but-quiet: OCR write left stale compA slot armed");
+	io_write(avr, TIFR1, OCFA);
+	expect_flag(avr, "OCF1A after armed-but-quiet OCR write", TIFR1, OCFA, s + 0x101);
+
+	// Unarmed non-quiet: OCR1A = TOP with clear OCF1A, then lowered while ahead
+	io_write(avr, OCR1AH, 0xff);
+	io_write(avr, OCR1AL, 0xff);
+	io_write(avr, TIFR1, OCFA);	// wakes TOV1, compA itself stays unarmed
+	if (t1->comp_armed & 1)
+		fail("unarmed non-quiet: compA unexpectedly armed at TOP");
+	io_write(avr, OCR1AH, 0x02);
+	io_write(avr, OCR1AL, 0x00);	// match at s + 0x201 is still ahead
+	if (!(t1->comp_armed & 1) || !has_slot_at(avr, t1, s + 0x201))
+		fail("unarmed non-quiet: lowering OCR1A from TOP did not arm compA");
+	expect_flag(avr, "OCF1A after unarmed non-quiet OCR1A<TOP", TIFR1, OCFA, s + 0x201);
+	avr_terminate(avr);
+
+	// 5. Fast PWM: writing a quiet unarmed OCR0B still runs comp_on_tov for
+	//    ahead comparators (OC0A) and applies the new OCR0B value.
+	avr = make_avr(NULL, 0);
+	avr_timer_t * t0 = get_timer(avr, '0');
+	hook_oc(avr, '0');
+	io_write(avr, OCR0A, 40);
+	io_write(avr, OCR0B, 10);
+	io_write(avr, TCCR0A, 0x80 | 0x03);	// COM0A1 non-inverting, COM0B=0, Fast PWM
+	skip_cycle0(avr);
+	io_write(avr, TCCR0B, 1);
+	s = avr->cycle;
+	// Wait past OCF0B match so compB is quiet and unarmed while OC0A runs
+	run_to(avr, s + 256 + 20, s);
+	if (!(avr->data[TIFR0] & OCFB) || (t0->comp_armed & (1 << AVR_TIMER_COMPB)))
+		fail("Fast PWM quiet OCR0B: compB not quiet/unarmed");
+	// Write OCR0B before OC0A's match (phase 20 < 41): comp_on_tov re-raises OC0A
+	unsigned cnt_before = oc[0].count;
+	io_write(avr, OCR0B, 80);
+	if (oc[0].level != 1 || oc[0].count != cnt_before + 1)
+		fail("Fast PWM quiet OCR0B (before OC0A): level=%d count=%u->%u",
+				oc[0].level, cnt_before, oc[0].count);
+	// Write OCR0B after OC0A's match (phase 50 > 41): OC0A must not re-raise
+	run_to(avr, s + 256 + 50, s);
+	cnt_before = oc[0].count;
+	io_write(avr, OCR0B, 120);
+	if (oc[0].level != 0 || oc[0].count != cnt_before)
+		fail("Fast PWM quiet OCR0B (after OC0A): level=%d count=%u->%u",
+				oc[0].level, cnt_before, oc[0].count);
+	// Verify OCR0B = 120 took effect
+	io_write(avr, TIFR0, OCFB);
+	expect_flag(avr, "Fast PWM OCF0B after quiet OCR0B=120", TIFR0, OCFB, s + 256 + 121);
+	// Verify OC0A waveform for 3 full periods after quiet OCR0B updates
+	while (avr->cycle < s + 5 * 256) {
+		step(avr);
+		check_tcnt0(avr, s);
+		int want = fast_pwm_level(s, avr->cycle, 40, 0);
+		if (oc[0].level != want)
+			fail("Fast PWM after quiet OCR0B: OC0A=%d at phase %u, expected %d",
+					oc[0].level, (unsigned)((avr->cycle - s) % 256), want);
+	}
+	avr_terminate(avr);
+}
+
 static void
 test_uart_poll_sleep(void)
 {
@@ -1254,6 +1482,7 @@ main(int argc, char ** argv)
 	test_shared_timsk_and_3comp();
 	test_fast_pwm();
 	test_ocr_write_on_other_match();
+	test_quiet_ocr_fastpath();
 	test_phase_correct_pwm();
 	test_timer1_tcnt();
 	test_idle_run_cycles();

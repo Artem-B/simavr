@@ -874,7 +874,8 @@ avr_timer_reconfigure(
  * OCRn of comp[compi] was written. Reconfigure only when the value in use
  * changes: OCRnH has no write hook, so the value before this low-byte write
  * already holds the new high byte. When only a non-TOP comparator changes,
- * update just that comparator, as avr_timer_reconfigure(p, 0) would.
+ * update just that comparator (returning early when it is unarmed, non-PWM
+ * and quiet), as avr_timer_reconfigure(p, 0) would.
  */
 static void
 avr_timer_ocr_changed(
@@ -899,22 +900,34 @@ avr_timer_ocr_changed(
 		return;
 	}
 
+	int is_pwm = (p->wgm_op_mode_kind == avr_timer_wgm_pwm ||
+			p->wgm_op_mode_kind == avr_timer_wgm_fast_pwm);
 	avr_timer_comp_t * c = &p->comp[compi];
-	avr_timer_sync_tov_base(p);
-	if (c->comp_cycles || (p->comp_armed & bit))
-		avr_cycle_timer_cancel(avr, avr_timer_comp_timers[compi], p);
-	p->comp_armed &= ~bit;
 	p->comp_ocr[compi] = ocr;
 	c->comp_cycles = ocr <= p->tov_top ? p->cs_div_value * (ocr + 1) : 0;
 
-	// what avr_timer_tov() does for the period start, as reconfigure did
-	// (skip other comparators whose match already fired on this cycle)
-	uint64_t elapsed = avr->cycle - p->tov_base;
-	for (int ci = 0; ci < AVR_TIMER_COMP_COUNT; ci++) {
-		uint64_t cc = p->comp[ci].comp_cycles;
-		if (cc && cc < p->tov_cycles &&
-				(ci == compi ? cc >= elapsed : cc > elapsed))
-			avr_timer_comp_on_tov(p, p->tov_base, ci);
+	// Lazy-capable + unarmed means no cycle timer is scheduled; !is_pwm skips
+	// comp_on_tov; quiet means COM == 0 and vector quiet, so tov_quiet cannot
+	// flip and neither this comparator nor overflow needs arming.
+	if (!(p->comp_armed & bit) && !is_pwm && avr_timer_comp_quiet(p, compi))
+		return;
+
+	avr_timer_sync_tov_base(p);
+	if (p->comp_armed & bit) {
+		avr_cycle_timer_cancel(avr, avr_timer_comp_timers[compi], p);
+		p->comp_armed &= ~bit;
+	}
+
+	if (is_pwm) {
+		// what avr_timer_tov() does for the period start, as reconfigure did
+		// (skip other comparators whose match already fired on this cycle)
+		uint64_t elapsed = avr->cycle - p->tov_base;
+		for (int ci = 0; ci < AVR_TIMER_COMP_COUNT; ci++) {
+			uint64_t cc = p->comp[ci].comp_cycles;
+			if (cc && cc < p->tov_cycles &&
+					(ci == compi ? cc >= elapsed : cc > elapsed))
+				avr_timer_comp_on_tov(p, p->tov_base, ci);
+		}
 	}
 	avr_timer_arm_comps(p, bit, avr->cycle);
 	avr_timer_rearm(p);	// the change can make the overflow observable

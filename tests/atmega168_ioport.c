@@ -87,7 +87,9 @@ int main()
 
 	PORTD = 0xe0;
 
-	/* Verify the interrupt flag is set. Result should be 3. */
+	/* Verify the interrupt flag is set. Result should be 1: INTF1 stays
+	 * clear because INT1 is still in low-level mode (EICRA bits 3:2 = 0).
+	 */
 
 	printf("F<%02X ", EIFR);
 

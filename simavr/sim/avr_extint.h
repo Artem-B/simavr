@@ -61,6 +61,10 @@ typedef struct avr_extint_t {
 		uint8_t			strict_lvl_trig;// enforces a repetitive interrupt triggering while the pin is held low
 	}	eint[EXTINT_COUNT];
 
+	// Internal state; kept at the tail to preserve public field offsets.
+	uint8_t			connected_mask;		// eint[i] pin IRQ connected
+	uint8_t			poll_active_mask;	// eint[i] level-trigger polling active
+	avr_irq_t *		pin_irq[EXTINT_COUNT];	// cached IOPORT pin IRQs
 } avr_extint_t;
 
 void avr_extint_init(avr_t * avr, avr_extint_t * p);

@@ -778,6 +778,16 @@ avr_timer_write_pending(
 	}
 }
 
+/* True if avr_raise_irq(irq, value) would neither notify nor change irq */
+static inline int
+_avr_timer_irq_raise_is_noop(
+		const avr_irq_t * irq,
+		uint32_t value)
+{
+	return !irq->hook && irq->value == value &&
+			!(irq->flags & (IRQ_FLAG_INIT | IRQ_FLAG_NOT));
+}
+
 static void
 avr_timer_irq_icp(
 		struct avr_irq_t * irq,
@@ -790,18 +800,32 @@ avr_timer_irq_icp(
 	// input capture disabled when ICR is used as top
 	if (p->mode.top == avr_timer_wgm_reg_icr)
 		return;
+	// Ignore AVR_IOPORT_OUTPUT (0x100) and other upper bits: logic level only.
+	uint8_t old_level = !!(irq->value & 0xff);
+	uint8_t new_level = !!(value & 0xff);
 	int bing = 0;
 	if (avr_regbit_get(avr, p->ices)) { // rising edge
-		if (!irq->value && value)
+		if (!old_level && new_level)
 			bing++;
 	} else {	// default, falling edge
-		if (irq->value && !value)
+		if (old_level && !new_level)
 			bing++;
 	}
 	if (!bing)
 		return;
 	// get current TCNT, copy it to ICR, and raise interrupt
 	uint16_t tcnt = _avr_timer_get_current_tcnt(p);
+	/* Stopped timer, ICIE clear, ICF already set and ICR already holding
+	 * this TCNT: the capture would change no state, so skip it. */
+	if (!p->cs_div_value && !p->icr.trace &&
+			!avr_regbit_get(avr, p->icr.enable) &&
+			avr_regbit_get(avr, p->icr.raised) &&
+			avr->data[p->r_icr] == (uint8_t)tcnt &&
+			(!p->r_icrh || avr->data[p->r_icrh] == (uint8_t)(tcnt >> 8)) &&
+			_avr_timer_irq_raise_is_noop(p->icr.irq + AVR_INT_IRQ_PENDING, 1) &&
+			_avr_timer_irq_raise_is_noop(avr->interrupts.irq + AVR_INT_IRQ_PENDING,
+					p->icr.vector))
+		return;
 	avr->data[p->r_icr] = tcnt;
 	if (p->r_icrh)
 		avr->data[p->r_icrh] = tcnt >> 8;

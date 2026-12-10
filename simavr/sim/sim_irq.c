@@ -22,6 +22,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdint.h>
 #ifndef SIMAVR_INTERNAL
 #define SIMAVR_INTERNAL
 #endif
@@ -36,6 +37,115 @@ typedef struct avr_irq_hook_t {
 	avr_irq_notify_t notify;	// called when IRQ is raised - optional if "chain" is on
 	void * param;				// "notify" parameter
 } avr_irq_hook_t;
+
+typedef struct avr_irq_watcher_t {
+	struct avr_irq_watcher_t * next;
+	avr_irq_t * base;
+	uint32_t count;
+	avr_irq_hook_change_t cb;
+	void * param;
+} avr_irq_watcher_t;
+
+static inline avr_t *
+_avr_irq_owner(const avr_irq_t * irq)
+{
+	return (irq && irq->pool) ? irq->pool->avr : NULL;
+}
+
+// Range test via uintptr_t: relational compares across unrelated objects are UB.
+static inline int
+_avr_irq_in_range(const avr_irq_t * irq, const avr_irq_t * base, uint32_t count)
+{
+	return (uintptr_t)irq - (uintptr_t)base < (uintptr_t)count * sizeof(avr_irq_t);
+}
+
+void
+_avr_irq_set_hook_change_cb(
+		avr_irq_t * irq,
+		uint32_t count,
+		avr_irq_hook_change_t cb,
+		void * param)
+{
+	avr_t * avr = _avr_irq_owner(irq);
+	if (!avr || !count || !cb)
+		return;
+	for (avr_irq_watcher_t * w = avr->irq_watchers; w; w = w->next)
+		if (w->base == irq && w->count == count && w->cb == cb && w->param == param)
+			return;	// already there
+	avr_irq_watcher_t * w = malloc(sizeof(*w));
+	if (!w)
+		return;
+	w->base = irq;
+	w->count = count;
+	w->cb = cb;
+	w->param = param;
+	w->next = avr->irq_watchers;
+	avr->irq_watchers = w;
+}
+
+static void
+_avr_irq_notify_watchers(avr_irq_t * irq)
+{
+	avr_t * avr = _avr_irq_owner(irq);
+	if (!avr || !avr->irq_watchers)
+		return;
+	for (avr_irq_watcher_t * w = avr->irq_watchers, * next; w; w = next) {
+		next = w->next;
+		if (_avr_irq_in_range(irq, w->base, w->count)) {
+			int count = 0;
+			for (avr_irq_hook_t * h = irq->hook; h; h = h->next)
+				count++;
+			w->cb(irq, count, w->param);
+		}
+	}
+}
+
+static void
+_avr_irq_remove_watchers(avr_irq_t * irq, uint32_t count)
+{
+	avr_t * avr = _avr_irq_owner(irq);
+	if (!avr)
+		return;
+	avr_irq_watcher_t ** pp = (avr_irq_watcher_t **)&avr->irq_watchers;
+	while (*pp) {
+		avr_irq_watcher_t * w = *pp;
+		if (_avr_irq_in_range(w->base, irq, count)) {
+			*pp = w->next;
+			free(w);
+		} else {
+			pp = &w->next;
+		}
+	}
+}
+
+void
+_avr_irq_free_watchers(avr_t * avr)
+{
+	if (!avr)
+		return;
+	avr_irq_watcher_t * w = avr->irq_watchers;
+	while (w) {
+		avr_irq_watcher_t * next = w->next;
+		free(w);
+		w = next;
+	}
+	avr->irq_watchers = NULL;
+}
+
+int
+_avr_irq_has_other_hooks(
+		const avr_irq_t * irq,
+		avr_irq_notify_t skip_notify,
+		void * skip_param)
+{
+	if (!irq)
+		return 0;
+	for (avr_irq_hook_t * hook = irq->hook; hook; hook = hook->next) {
+		if (!(hook->notify == skip_notify && hook->param == skip_param))
+			return 1;
+	}
+	return 0;
+}
 
 static void
 _avr_irq_pool_add(
@@ -126,6 +236,7 @@ avr_free_irq(
 {
 	if (!irq || !count)
 		return;
+	_avr_irq_remove_watchers(irq, count);
 	for (int i = 0; i < count; i++) {
 		avr_irq_t * iq = irq + i;
 		if (iq->pool)
@@ -162,9 +273,11 @@ avr_irq_register_notify(
 	} else {
 		do {
 			if (hook->notify == notify && hook->param == param) {
-				if (irq->pool->avr->resetting) {
+				avr_t * avr = _avr_irq_owner(irq);
+				if (avr && avr->resetting) {
 					irq->value = 0;
 					irq->flags |= IRQ_FLAG_INIT;
+					_avr_irq_notify_watchers(irq);
 				}
 				return;	// already there
 			}
@@ -176,6 +289,7 @@ avr_irq_register_notify(
 	}
 	hook->notify = notify;
 	hook->param = param;
+	_avr_irq_notify_watchers(irq);
 }
 
 void
@@ -197,6 +311,7 @@ avr_irq_unregister_notify(
 			else
 				irq->hook = hook->next;
 			free(hook);
+			_avr_irq_notify_watchers(irq);
 			return;
 		}
 		prev = hook;
@@ -204,17 +319,21 @@ avr_irq_unregister_notify(
 	}
 }
 
-void
-_avr_raise_irq_float_hooks(
+static inline void
+_avr_raise_irq_hooks(
 		avr_irq_t * irq,
 		uint32_t output,
-		int floating)
+		int floating,
+		avr_irq_notify_t skip_notify,
+		void * skip_param)
 {
 	avr_irq_hook_t *hook = irq->hook;
 	while (hook) {
 		avr_irq_hook_t * next = hook->next;
 			// prevents reentrance / endless calling loops
-		if (hook->busy == 0) {
+		if (hook->busy == 0 &&
+				!(skip_notify && hook->notify == skip_notify &&
+				  hook->param == skip_param)) {
 			hook->busy++;
 			if (hook->notify) {
 				hook->notify(irq, output, hook->param);
@@ -234,6 +353,26 @@ _avr_raise_irq_float_hooks(
 	// can themselves compare for old/new values between their parameter
 	// they are passed (new value) and the previous irq->value
 	irq->value = output;
+}
+
+void
+_avr_raise_irq_float_hooks(
+		avr_irq_t * irq,
+		uint32_t output,
+		int floating)
+{
+	_avr_raise_irq_hooks(irq, output, floating, NULL, NULL);
+}
+
+void
+_avr_raise_irq_float_hooks_skip(
+		avr_irq_t * irq,
+		uint32_t output,
+		int floating,
+		avr_irq_notify_t skip_notify,
+		void * skip_param)
+{
+	_avr_raise_irq_hooks(irq, output, floating, skip_notify, skip_param);
 }
 
 void
@@ -276,6 +415,7 @@ avr_connect_irq(
 		hook = _avr_alloc_irq_hook(&hook);
 	}
 	hook->chain = dst;
+	_avr_irq_notify_watchers(src);
 }
 
 void
@@ -298,6 +438,7 @@ avr_unconnect_irq(
 			else
 				src->hook = hook->next;
 			free(hook);
+			_avr_irq_notify_watchers(src);
 			return;
 		}
 		prev = hook;
@@ -318,4 +459,5 @@ avr_irq_set_flags(
 		uint8_t flags )
 {
 	irq->flags = flags;
+	_avr_irq_notify_watchers(irq);
 }

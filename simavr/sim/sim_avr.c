@@ -219,6 +219,7 @@ avr_terminate(
 	if (avr->binlog)
 		avr_binlog_close(avr);
 	avr_deallocate_ios(avr);
+	_avr_irq_free_watchers(avr);
 
 	avr_core_invalidate_decode_cache(avr);
 	if (avr->flash) free(avr->flash);

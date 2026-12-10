@@ -482,6 +482,7 @@ typedef struct avr_t {
 	avr_cycle_count_t	jit_end_cycle;		// cycle deadline during active JIT execution
 	void *				bin_trace;			// optional binary instruction trace (sim_trace)
 	void *				binlog;				// optional structured binary AVR_LOG (sim_log)
+	void *				irq_watchers;		// internal IRQ hook-change watcher list (sim_irq)
 } avr_t;
 
 /* See AVR_LOG_ENABLED() above. */

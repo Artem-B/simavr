@@ -125,11 +125,43 @@ avr_raise_irq_float(
 		int floating);
 
 #ifdef SIMAVR_INTERNAL
+typedef void (*avr_irq_hook_change_t)(
+		struct avr_irq_t * irq,
+		int hook_count,
+		void * param);
+
+void
+_avr_irq_set_hook_change_cb(
+		avr_irq_t * irq,
+		uint32_t count,
+		avr_irq_hook_change_t cb,
+		void * param);
+
+struct avr_t;
+//! Frees all hook-change watchers owned by 'avr' (called by avr_terminate)
+void
+_avr_irq_free_watchers(
+		struct avr_t * avr);
+
+int
+_avr_irq_has_other_hooks(
+		const avr_irq_t * irq,
+		avr_irq_notify_t skip_notify,
+		void * skip_param);
+
 void
 _avr_raise_irq_float_hooks(
 		avr_irq_t * irq,
 		uint32_t output,
 		int floating);
+
+void
+_avr_raise_irq_float_hooks_skip(
+		avr_irq_t * irq,
+		uint32_t output,
+		int floating,
+		avr_irq_notify_t skip_notify,
+		void * skip_param);
 
 static inline void
 _avr_raise_irq_float_inline(

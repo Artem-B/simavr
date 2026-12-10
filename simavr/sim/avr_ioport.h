@@ -124,6 +124,15 @@ typedef struct avr_ioport_t {
 	struct {
 		uint8_t pull_mask, pull_value;
 	} external;
+
+	// Internal state; kept at the tail to preserve public field offsets.
+	// Cached fast-path state for PIN0..7 and lazy r_pin read handler.
+	uint8_t		pin_ext_hooks;		// bitmask of PIN0..7 IRQs with external hooks
+	uint8_t		pin_irq_val;		// cached logic values (0/1) of PIN0..7 IRQs
+	uint8_t		pin_init_mask;		// bitmask of PIN0..7 needing full IRQ check
+	uint8_t		pin_special_flags;	// bitmask of PIN0..7 with NOT or !FILTERED
+	uint8_t		pin_read_registered;// non-zero if avr_ioport_read is registered
+	uint8_t		pin_ext_driven;		// bitmask of PIN0..7 ever driven via irq_notify
 } avr_ioport_t;
 
 void avr_ioport_init(avr_t * avr, avr_ioport_t * port);

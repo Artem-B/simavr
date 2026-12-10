@@ -36,6 +36,20 @@
 extern "C" {
 #endif
 
+/* Exit modes returned via avr_jit_run_args_t.exit_mode */
+enum {
+	AVR_JIT_EXIT_NORMAL = 0, /* normal exit: caller checks rem/state/interrupts */
+	AVR_JIT_EXIT_RETURN = 1, /* slice boundary handled; batch must return avr->pc */
+	AVR_JIT_EXIT_INTERP = 2, /* new slice started; run next insn in interpreter */
+	AVR_JIT_EXIT_CRASH  = 3, /* avr->pc >= avr->flashend after boundary -> crash() */
+};
+
+typedef struct avr_jit_run_args_t {
+	avr_cycle_count_t batch_start;
+	const void *      decode_cache;
+	int               exit_mode;
+} avr_jit_run_args_t;
+
 #if defined(SIMAVR_CORE_SLJIT) && defined(SIMAVR_CORE_THREADED) && defined(__GNUC__)
 #define SIMAVR_HAVE_JIT 1
 
@@ -49,10 +63,12 @@ void avr_jit_invalidate(avr_t * avr);
 
 /*
  * Run compiled blocks starting at word PC `start_word` while *rem_io exceeds
- * the current block's cycle budget. Returns the word PC where the JIT exited
- * (updating *rem_io with the remaining cycle budget).
+ * the current block's cycle budget. In batched mode, may also process slice
+ * boundaries directly via avr_jit_slice_continue(). Returns the word PC where
+ * the JIT exited (updating *rem_io and args->exit_mode).
  */
-uint32_t avr_jit_run(avr_t * avr, uint32_t start_word, int64_t * rem_io);
+uint32_t avr_jit_run(avr_t * avr, uint32_t start_word, int64_t * rem_io,
+					 avr_jit_run_args_t * args);
 
 static inline int avr_jit_should_try(avr_t * avr, uint32_t word_pc) {
 	avr_jit_head_t * h = (avr_jit_head_t *)avr->jit_state;
@@ -63,8 +79,12 @@ static inline int avr_jit_should_try(avr_t * avr, uint32_t word_pc) {
 #define SIMAVR_HAVE_JIT 0
 
 static inline void avr_jit_invalidate(avr_t * avr) { (void)avr; }
-static inline uint32_t avr_jit_run(avr_t * avr, uint32_t start_word, int64_t * rem_io) {
-	(void)avr; (void)rem_io; return start_word;
+static inline uint32_t avr_jit_run(avr_t * avr, uint32_t start_word, int64_t * rem_io,
+								   avr_jit_run_args_t * args) {
+	(void)avr; (void)rem_io;
+	if (args)
+		args->exit_mode = AVR_JIT_EXIT_NORMAL;
+	return start_word;
 }
 static inline int avr_jit_should_try(avr_t * avr, uint32_t word_pc) {
 	(void)avr; (void)word_pc; return 0;

@@ -38,12 +38,6 @@
 
 #if SIMAVR_USE_THREADED_CORE
 
-#if CONFIG_SIMAVR_TRACE
-#define _AVR_TRACE_ACTIVE(a) ((a)->trace)
-#else
-#define _AVR_TRACE_ACTIVE(a) (0)
-#endif
-
 static inline uint16_t
 _avr_flash_read16le(avr_t * avr, avr_flashaddr_t addr)
 {
@@ -774,26 +768,45 @@ jit_reenter:
 		uint32_t _jw = (uint32_t)(ip - base);
 		if (likely(_jw < flash_words) && avr_jit_should_try(avr, _jw)) {
 			int64_t _jrem = rem;
+			avr_jit_run_args_t _jargs = {
+				.batch_start  = start_cycle,
+				.decode_cache = base,
+				.exit_mode    = AVR_JIT_EXIT_NORMAL,
+			};
 			avr->jit_end_cycle = end_cycle;
-			_jw = avr_jit_run(avr, _jw, &_jrem);
+			_jw = avr_jit_run(avr, _jw, &_jrem, &_jargs);
 			rem = _jrem;
 			end_cycle = avr->jit_end_cycle;
-			if (unlikely(_jw >= flash_words)) {
-				avr->pc = _jw << 1;
-				avr->cycle = end_cycle - (avr_cycle_count_t)rem;
+			if (_jargs.exit_mode == AVR_JIT_EXIT_RETURN)
+				return avr->pc;
+			if (unlikely(_jargs.exit_mode == AVR_JIT_EXIT_CRASH)) {
 				crash(avr);
 				return 0;
 			}
-			if (unlikely(rem <= 0 || avr->state != cpu_Running ||
-						 avr->interrupt_state != 0 || avr->decode_cache != base ||
-						 avr->bin_trace != NULL ||
-						 _AVR_TRACE_ACTIVE(avr))) {
-				avr->pc = _jw << 1;
-				avr->cycle = end_cycle - (avr_cycle_count_t)rem;
-				exit_next_pc = avr->pc;
-				goto slice_done;
+			if (batched && likely(avr->batch_end_cycle)) {
+				batch_end = avr->batch_end_cycle;
+				tracked_limit = avr->batch_tracked_limit;
 			}
-			ip = base + _jw;
+			if (_jargs.exit_mode == AVR_JIT_EXIT_INTERP) {
+				ip = base + _jw;
+			} else {
+				if (unlikely(_jw >= flash_words)) {
+					avr->pc = _jw << 1;
+					avr->cycle = end_cycle - (avr_cycle_count_t)rem;
+					crash(avr);
+					return 0;
+				}
+				if (unlikely(rem <= 0 || avr->state != cpu_Running ||
+							 avr->interrupt_state != 0 || avr->decode_cache != base ||
+							 avr->bin_trace != NULL ||
+							 _AVR_TRACE_ACTIVE(avr))) {
+					avr->pc = _jw << 1;
+					avr->cycle = end_cycle - (avr_cycle_count_t)rem;
+					exit_next_pc = avr->pc;
+					goto slice_done;
+				}
+				ip = base + _jw;
+			}
 		}
 	}
 #endif

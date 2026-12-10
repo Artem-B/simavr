@@ -49,6 +49,8 @@
 #include "sim_interrupts.h"
 #include "sim_io.h"
 #include "sim_irq.h"
+#include "sim_jit.h"
+#include "sim_trace.h"
 #include "avr_ioport.h"
 #include "avr_spi.h"
 #include "avr_timer.h"
@@ -1831,6 +1833,901 @@ test_crash_pc_zero_in_batch(void)
 		   (unsigned long long)ref_cycle);
 }
 
+/* --- 12. SLJIT mid-block RETI target compilation & cycle-exact equivalence (F3 Part A) --- */
+static void
+test_sljit_midblock_reti_compile(void)
+{
+	enum { L_MAIN = 1, L_LOOP, L_ISR };
+	asm_t prog, * A = &prog;
+	a_init(A);
+	RJMP(L_MAIN);
+	a_org(A, VEC_TIMER0_COMPA_W);
+	RJMP(L_ISR);
+	a_label(A, L_MAIN);
+	LDI(16, 0x01); OUT(IO_DDRB, 16);     /* PB0 output */
+	LDI(17, 0x01);                       /* toggle mask */
+	LDI(20, 0);                          /* ISR counter */
+	LDI(21, 0);                          /* main accumulator 1 */
+	LDI(22, 0);                          /* main accumulator 2 */
+	LDI(23, 3);                          /* step constant */
+	LDI(16, 0x02); OUT(IO_TCCR0A, 16);   /* CTC mode */
+	LDI(16, 37);   OUT(IO_OCR0A, 16);    /* period = 38 cycles (38 - 10 ISR = 28 == 1 mod 9) */
+	LDI(16, 0x02); STS(DATA_TIMSK0, 16); /* OCIE0A */
+	SEI();
+	LDI(16, 0x01); OUT(IO_TCCR0B, 16);   /* /1 prescaler */
+	a_label(A, L_LOOP);
+	/* 8 distinct 1-word instructions (9 cycles/iter when taken) inside compiled self-loop */
+	ADD(21, 23);
+	INC(22);
+	NOP();
+	ADD(22, 21);
+	INC(21);
+	NOP();
+	CPI(20, 120);
+	BRNE(L_LOOP);
+	CLI();
+	SLEEP();
+
+	a_label(A, L_ISR);
+	IN(18, IO_PORTB);
+	EOR(18, 17);
+	OUT(IO_PORTB, 18);
+	INC(20);
+	RETI();
+	a_link(A);
+
+	snap_t ref, s10k, src;
+	check_all_modes("sljit_midblock_reti_compile", A, setup_portb_watch, &ref, &s10k, &src);
+	if (ref.data[20] != 120)
+		fail("sljit_midblock_reti_compile: r20=%u, expected 120", ref.data[20]);
+	if (s10k.calls > 3 || src.calls > 3)
+		fail("sljit_midblock_reti_compile: expected <= 3 batch calls, got limit10k=%d rc=%d",
+			 s10k.calls, src.calls);
+
+#if SIMAVR_HAVE_JIT
+	/* Verify that every single mid-block word PC in L_LOOP was compiled by SLJIT */
+	avr_t * avr = avr_make_mcu_by_name("atmega328p");
+	if (!avr)
+		fail("unknown MCU atmega328p");
+	avr_init(avr);
+	avr->log = LOG_NONE;
+	avr->sleep = NULL;
+	avr_loadcode(avr, (uint8_t *)A->w, (uint32_t)(A->n * sizeof(uint16_t)), 0);
+	avr->run_cycle_limit = 10000;
+	int calls = 0;
+	while (calls < 20 && (avr->state == cpu_Running || avr->state == cpu_Sleeping)) {
+		avr_run(avr);
+		calls++;
+	}
+	if (avr->state != cpu_Done || avr->cycle != ref.cycle)
+		fail("sljit_midblock_reti_compile JIT verify: state=%d cyc=%llu ref=%llu",
+			 avr->state, (unsigned long long)avr->cycle, (unsigned long long)ref.cycle);
+	avr_jit_head_t * jh = (avr_jit_head_t *)avr->jit_state;
+	if (!jh || !jh->block_tried)
+		fail("sljit_midblock_reti_compile: jit_state missing");
+	int loop_w = A->lbl[L_LOOP];
+	for (int i = 0; i < 8; i++) {
+		if (jh->block_tried[loop_w + i] != 1)
+			fail("sljit_midblock_reti_compile: loop word +%d (0x%04x) not compiled (tried=%u)",
+				 i, (loop_w + i) << 1, jh->block_tried[loop_w + i]);
+	}
+	avr_terminate(avr);
+#endif
+
+	printf("sljit_midblock_reti_compile: OK (cyc=%llu, 8/8 loop PCs, limit10k=%d calls)\n",
+		   (unsigned long long)ref.cycle, s10k.calls);
+}
+
+/* --- 13. In-JIT IO write raising immediate IRQ (rem == 0 -> slice_continue -> ISR -> RETI) --- */
+static void
+test_sljit_io_immediate_irq_continue(void)
+{
+	enum { L_MAIN = 1, L_WARM, L_LOOP, L_ISR_A, L_ISR_B };
+	asm_t prog, * A = &prog;
+	a_init(A);
+	RJMP(L_MAIN); NOP();
+	RJMP(L_ISR_A); NOP(); /* vec_a (word 2) */
+	RJMP(L_ISR_B); NOP(); /* vec_b (word 4) */
+	a_label(A, L_MAIN);
+	LDI(26, 0x00); LDI(27, 0x01); /* X = 0x100 trail */
+	LDI(24, 0);                   /* ISR A count */
+	LDI(25, 0);                   /* ISR B count */
+	LDI(16, 0x03); STS(HOOK_IE, 16);
+	SEI();
+	/* Warm-up loop so SLJIT compiles before the IO-triggered IRQ loop */
+	LDI(20, 10);
+	a_label(A, L_WARM);
+	DEC(20);
+	BRNE(L_WARM);
+	/* 40 iterations of in-JIT STS raising immediate IRQ A, then immediate A+B */
+	LDI(20, 40);
+	LDI(21, 0x01);
+	LDI(22, 0x03);
+	a_label(A, L_LOOP);
+	STS(HOOK_CTRL, 21);           /* immediate vec_a (rem==0 -> slice_continue -> ISR_A) */
+	INC(23);                      /* runs right after RETI from ISR_A */
+	STS(HOOK_CTRL, 22);           /* immediate vec_a + vec_b (back-to-back) */
+	INC(23);                      /* 1-insn delay between ISR_A RETI and ISR_B */
+	DEC(20);
+	BRNE(L_LOOP);
+	CLI();
+	SLEEP();
+
+	a_label(A, L_ISR_A);
+	INC(24);
+	ST_XP(24);
+	RETI();
+
+	a_label(A, L_ISR_B);
+	INC(25);
+	ST_XP(23);
+	RETI();
+	a_link(A);
+
+	snap_t ref, s10k, src;
+	check_all_modes("sljit_io_immediate_irq_continue", A, setup_custom_irqs, &ref, &s10k, &src);
+	if (ref.data[24] != 80 || ref.data[25] != 40 || ref.data[23] != 80)
+		fail("sljit_io_immediate_irq_continue: r24=%u r25=%u r23=%u (expected 80, 40, 80)",
+			 ref.data[24], ref.data[25], ref.data[23]);
+	if (s10k.calls > 2 || src.calls > 2)
+		fail("sljit_io_immediate_irq_continue: expected <= 2 batch calls, got limit10k=%d rc=%d",
+			 s10k.calls, src.calls);
+	printf("sljit_io_immediate_irq_continue: OK (cyc=%llu, 120 ISRs, limit10k=%d calls)\n",
+		   (unsigned long long)ref.cycle, s10k.calls);
+}
+
+/* --- 14. Compiled RETI to pre-compiled target with back-to-back pending IRQ (slice_continue) --- */
+static void
+test_sljit_reti_back_to_back_delay(void)
+{
+	enum { L_MAIN = 1, L_LOOP, L_POST_RETI, L_ISR_A, L_ISR_B };
+	asm_t prog, * A = &prog;
+	a_init(A);
+	RJMP(L_MAIN); NOP();
+	RJMP(L_ISR_A); NOP(); /* vec_a (word 2) */
+	RJMP(L_ISR_B); NOP(); /* vec_b (word 4) */
+	a_label(A, L_MAIN);
+	LDI(26, 0x00); LDI(27, 0x01); /* X = 0x100 trail */
+	LDI(20, 26);                  /* iter 0 warmup + 25 IRQ iterations */
+	LDI(21, 0x01);                /* raise vec_a */
+	LDI(22, 0x02);                /* raise vec_b (from inside ISR_A while I=0) */
+	LDI(23, 0);                   /* 0 on warmup pass so L_POST_RETI compiles as block entry */
+	LDI(24, 0);                   /* incremented by 1st post-RETI insn */
+	LDI(25, 0);                   /* incremented by 2nd post-RETI insn */
+	LDI(16, 0x03); STS(HOOK_IE, 16);
+	SEI();
+	a_label(A, L_LOOP);
+	CPI(23, 0);
+	BREQ(L_POST_RETI);            /* warmup compiles jit->blocks[L_POST_RETI] before RETI runs */
+	STS(HOOK_CTRL, 21);           /* enters ISR_A; ISR_A raises pending vec_b then RETI */
+	a_label(A, L_POST_RETI);
+	INC(24);                      /* MUST execute before ISR_B (1-insn RETI delay) */
+	INC(25);                      /* MUST execute AFTER ISR_B */
+	LDI(23, 1);
+	DEC(20);
+	BRNE(L_LOOP);
+	CLI();
+	SLEEP();
+
+	a_label(A, L_ISR_A);
+	STS(HOOK_CTRL, 22);           /* vec_b is pending when RETI sets I=1 */
+	RETI();
+
+	a_label(A, L_ISR_B);
+	ST_XP(24);                    /* must see i+2 */
+	ST_XP(25);                    /* must see i+1 */
+	RETI();
+	a_link(A);
+
+	snap_t ref, s10k, src;
+	check_all_modes("sljit_reti_back_to_back_delay", A, setup_custom_irqs, &ref, &s10k, &src);
+	if (ref.data[24] != 26 || ref.data[25] != 26)
+		fail("sljit_reti_back_to_back_delay: r24=%u r25=%u (expected 26, 26)",
+			 ref.data[24], ref.data[25]);
+	for (int i = 0; i < 25; i++) {
+		uint8_t seen24 = ref.data[0x100 + 2 * i];
+		uint8_t seen25 = ref.data[0x100 + 2 * i + 1];
+		if (seen24 != (uint8_t)(i + 2) || seen25 != (uint8_t)(i + 1))
+			fail("sljit_reti_back_to_back_delay iter %d: seen r24=%u r25=%u (expected %d, %d)",
+				 i, seen24, seen25, i + 2, i + 1);
+	}
+#if SIMAVR_HAVE_JIT
+	/* Verify L_POST_RETI was compiled as a block entry so RETI entered slice_continue */
+	{
+		snap_t dummy;
+		memset(&dummy, 0, sizeof(dummy));
+		avr_t * avr = avr_make_mcu_by_name("atmega328p");
+		avr_init(avr);
+		avr->log = LOG_NONE;
+		avr->sleep = NULL;
+		avr_loadcode(avr, (uint8_t *)A->w, (uint32_t)(A->n * sizeof(uint16_t)), 0);
+		setup_custom_irqs(avr, &dummy);
+		avr->run_cycle_limit = 10000;
+		while (avr->state == cpu_Running)
+			avr_run(avr);
+		avr_jit_head_t * jh = (avr_jit_head_t *)avr->jit_state;
+		if (!jh || !jh->block_tried || jh->block_tried[A->lbl[L_POST_RETI]] != 1)
+			fail("sljit_reti_back_to_back_delay: L_POST_RETI (word %d) not compiled",
+				 A->lbl[L_POST_RETI]);
+		avr_terminate(avr);
+	}
+#endif
+	printf("sljit_reti_back_to_back_delay: OK (cyc=%llu, 25/25 exact 1-insn delay)\n",
+		   (unsigned long long)ref.cycle);
+}
+
+/* --- 15. Hooked-STS +1-cycle timers exercising every avr_jit_slice_continue() path --- */
+enum {
+	TCB_NOOP = 1,
+	TCB_REG_IO_READ,
+	TCB_RESET,
+	TCB_LIMIT_1,
+	TCB_LIMIT_48,
+	TCB_LIMIT_420,
+	TCB_SLEEP_STATE,
+	TCB_STOP_WITH_IRQ,
+	TCB_SRAM_TP,
+	TCB_SPL_IRQ,
+	TCB_DECODE_CACHE,
+	TCB_BIN_TRACE,
+	TCB_GDB,
+};
+
+static struct {
+	int     action;
+	int     fired;
+	int     dyn_reads;
+	int     tp_hits;
+	uint8_t tp_val;
+	int     spl_irqs;
+} g_sc_tcb;
+
+static uint8_t
+sc_dyn_read_cb(avr_t * avr, avr_io_addr_t addr, void * param)
+{
+	(void)avr;
+	(void)addr;
+	(void)param;
+	g_sc_tcb.dyn_reads++;
+	return (uint8_t)(0x80 + g_sc_tcb.dyn_reads);
+}
+
+static void
+sc_sram_tp_cb(struct avr_irq_t * irq, uint32_t value, void * param)
+{
+	(void)irq;
+	(void)param;
+	g_sc_tcb.tp_hits++;
+	g_sc_tcb.tp_val = (uint8_t)value;
+}
+
+static void
+sc_spl_irq_cb(struct avr_irq_t * irq, uint32_t value, void * param)
+{
+	(void)irq;
+	(void)value;
+	(void)param;
+	g_sc_tcb.spl_irqs++;
+}
+
+static avr_cycle_count_t
+sc_timer_cb(struct avr_t * avr, avr_cycle_count_t when, void * param)
+{
+	(void)when;
+	(void)param;
+	g_sc_tcb.fired++;
+	switch (g_sc_tcb.action) {
+		case TCB_NOOP:
+			break;
+		case TCB_REG_IO_READ:
+			avr_register_io_read(avr, HOOK_DYN, sc_dyn_read_cb, NULL);
+			break;
+		case TCB_RESET:
+			if (g_sc_tcb.fired == 1)
+				avr_reset(avr);
+			break;
+		case TCB_LIMIT_1:
+			avr->run_cycle_limit = 1;
+			break;
+		case TCB_LIMIT_48:
+			avr->run_cycle_limit = 48;
+			break;
+		case TCB_LIMIT_420:
+			avr->run_cycle_limit = 420;
+			break;
+		case TCB_SLEEP_STATE:
+			avr->state = cpu_Sleeping;
+			break;
+		case TCB_STOP_WITH_IRQ:
+			avr->state = cpu_Stopped;
+			avr_raise_interrupt(avr, &g_custom.vec_a);
+			break;
+		case TCB_SRAM_TP: {
+			avr_irq_t * tp = avr_get_memory_irq(avr, 0x0150, 0);
+			if (tp)
+				avr_irq_register_notify(tp, sc_sram_tp_cb, NULL);
+			break;
+		}
+		case TCB_SPL_IRQ: {
+			avr_irq_t * spl = avr_iomem_getirq(avr, R_SPL, NULL, AVR_IOMEM_IRQ_ALL);
+			if (spl)
+				avr_irq_register_notify(spl, sc_spl_irq_cb, NULL);
+			break;
+		}
+		case TCB_DECODE_CACHE:
+			avr_core_invalidate_decode_cache(avr);
+			break;
+		case TCB_BIN_TRACE:
+			if (!avr->bin_trace)
+				avr_trace_open(avr, "/dev/null", 0);
+			break;
+		case TCB_GDB: {
+			static char dummy_gdb[64];
+			avr->gdb = (struct avr_gdb_t *)dummy_gdb;
+			break;
+		}
+	}
+	return 0;
+}
+
+/*
+ * Hooked write callback: schedules sc_timer_cb at +1 cycle (inside the 2-cycle
+ * STS), so avr_jit_io_finish returns rem = -1 and jumps straight to slice_stub
+ * -> avr_jit_slice_continue() where sc_timer_cb runs.
+ */
+static void
+sc_io_write_cb(avr_t * avr, avr_io_addr_t addr, uint8_t v, void * param)
+{
+	(void)param;
+	avr->data[addr] = v;
+	g_sc_tcb.action = v;
+	avr_cycle_timer_register(avr, 1, sc_timer_cb, NULL);
+}
+
+static avr_t *
+sc_make_avr(const asm_t * prog)
+{
+	memset(&g_sc_tcb, 0, sizeof(g_sc_tcb));
+	avr_t * avr = avr_make_mcu_by_name("atmega328p");
+	if (!avr)
+		fail("unknown MCU atmega328p");
+	avr_init(avr);
+	avr->log = LOG_NONE;
+	avr->sleep = NULL;
+	avr_loadcode(avr, (uint8_t *)prog->w, (uint32_t)(prog->n * sizeof(uint16_t)), 0);
+	avr_register_io_write(avr, HOOK_CTRL, sc_io_write_cb, NULL);
+	return avr;
+}
+
+static void
+test_sljit_slice_continue_callbacks(void)
+{
+	/* (a) MF1 regression: timer callback inside slice_continue calls
+	 *     avr_register_io_read() (pending_invalidate). Batch MUST NOT return
+	 *     early, MUST invalidate stale JIT so subsequent LDS invokes hook,
+	 *     and MUST match limit=1 reference state. */
+	{
+		enum { L_OUTER = 1, L_SKIP_TRIG, L_INNER };
+		asm_t prog, * A = &prog;
+		a_init(A);
+		LDI(26, 0x00); LDI(27, 0x01);          /* X = 0x100 read log */
+		LDI(16, 0x33); STS(HOOK_DYN, 16);
+		LDI(20, 0);                            /* outer counter 0..24 */
+		a_label(A, L_OUTER);
+		LDS(19, HOOK_DYN);                     /* compiled unhooked on iter 0 */
+		ST_XP(19);
+		CPI(20, 1);
+		BRNE(L_SKIP_TRIG);
+		LDI(16, TCB_REG_IO_READ);
+		STS(HOOK_CTRL, 16);                    /* timer +1 -> pending_invalidate in slice_continue */
+		a_label(A, L_SKIP_TRIG);
+		LDI(21, 160);                          /* ~480 cycles/iter -> ~12k total */
+		a_label(A, L_INNER);
+		DEC(21);
+		BRNE(L_INNER);
+		INC(20);
+		CPI(20, 25);
+		BRNE(L_OUTER);
+		CLI();
+		SLEEP();
+		a_link(A);
+
+		avr_cycle_count_t ref_cyc = 0;
+		uint8_t ref_log[25];
+		{
+			avr_t * avr = sc_make_avr(A);
+			avr->run_cycle_limit = 1;
+			avr->run_cycle_count = 1;
+			while (avr->state == cpu_Running)
+				avr_run(avr);
+			if (avr->state != cpu_Done || g_sc_tcb.fired != 1 || g_sc_tcb.dyn_reads != 23)
+				fail("slice_continue mf1 ref: state=%d fired=%d dyn=%d",
+					 avr->state, g_sc_tcb.fired, g_sc_tcb.dyn_reads);
+			ref_cyc = avr->cycle;
+			memcpy(ref_log, &avr->data[0x100], sizeof(ref_log));
+			avr_terminate(avr);
+		}
+		for (int use_rc = 0; use_rc < 2; use_rc++) {
+			avr_t * avr = sc_make_avr(A);
+			if (!use_rc) {
+				avr->run_cycle_limit = 10000;
+				avr_run(avr);
+			} else {
+				avr->run_cycle_limit = 1;
+				avr->run_cycle_count = 1;
+				avr_run_cycles(avr, 10000);
+			}
+			/* First batch MUST run full ~10000 cycles, NOT return early on pending_invalidate */
+			if (avr->state != cpu_Running || avr->cycle < 10000 || avr->cycle > 10020 ||
+				g_sc_tcb.fired != 1 || g_sc_tcb.dyn_reads < 18)
+				fail("slice_continue mf1 (use_rc=%d) batch1 early return: "
+					 "state=%d cyc=%llu fired=%d dyn=%d",
+					 use_rc, avr->state, (unsigned long long)avr->cycle,
+					 g_sc_tcb.fired, g_sc_tcb.dyn_reads);
+			if (!use_rc)
+				avr_run(avr);
+			else
+				avr_run_cycles(avr, 10000);
+			if (avr->state != cpu_Done || avr->cycle != ref_cyc ||
+				g_sc_tcb.dyn_reads != 23 ||
+				memcmp(&avr->data[0x100], ref_log, sizeof(ref_log)) != 0)
+				fail("slice_continue mf1 (use_rc=%d) finish mismatch: "
+					 "state=%d cyc=%llu(%llu) dyn=%d",
+					 use_rc, avr->state, (unsigned long long)avr->cycle,
+					 (unsigned long long)ref_cyc, g_sc_tcb.dyn_reads);
+			avr_terminate(avr);
+		}
+	}
+
+	/* (b) Timer callback doing avr_reset() inside slice_continue (batch_end_cycle == 0) */
+	{
+		enum { L_LOOP = 1 };
+		asm_t prog, * A = &prog;
+		a_init(A);
+		LDI(16, TCB_RESET);
+		STS(HOOK_CTRL, 16);
+		LDI(20, 50);
+		a_label(A, L_LOOP);
+		INC(21);
+		DEC(20);
+		BRNE(L_LOOP);
+		CLI();
+		SLEEP();
+		a_link(A);
+
+		for (int mode = 0; mode < 3; mode++) {
+			avr_t * avr = sc_make_avr(A);
+			if (mode == MODE_LIMIT1) {
+				avr->run_cycle_limit = 1;
+				avr->run_cycle_count = 1;
+				while (g_sc_tcb.fired == 0 && avr->cycle < 100)
+					avr_run(avr);
+			} else if (mode == MODE_LIMIT10K) {
+				avr->run_cycle_limit = 10000;
+				avr_run(avr);
+			} else {
+				avr->run_cycle_limit = 1;
+				avr->run_cycle_count = 1;
+				avr_run_cycles(avr, 10000);
+			}
+			if (g_sc_tcb.fired != 1 || avr->state != cpu_Running ||
+				avr->pc != 0 || avr->cycle != 0 || avr->data[21] != 0)
+				fail("slice_continue reset (mode=%d): fired=%d state=%d pc=%04x cyc=%llu r21=%u",
+					 mode, g_sc_tcb.fired, avr->state, avr->pc,
+					 (unsigned long long)avr->cycle, avr->data[21]);
+			avr_terminate(avr);
+		}
+	}
+
+	/* (c) Timer callback lowering run_cycle_limit to 1 and 420 inside slice_continue */
+	{
+		/* c1: limit -> 1 */
+		enum { L_SPIN = 1 };
+		asm_t prog, * A = &prog;
+		a_init(A);
+		LDI(16, TCB_LIMIT_1);
+		STS(HOOK_CTRL, 16);
+		LDI(21, 0);
+		a_label(A, L_SPIN);
+		INC(21);
+		NOP();
+		RJMP(L_SPIN);
+		a_link(A);
+
+		avr_cycle_count_t ref_cyc = 0;
+		avr_flashaddr_t ref_pc = 0;
+		for (int mode = 0; mode < 3; mode++) {
+			avr_t * avr = sc_make_avr(A);
+			if (mode == MODE_LIMIT1) {
+				avr->run_cycle_limit = 1;
+				avr->run_cycle_count = 1;
+				while (g_sc_tcb.fired == 0)
+					avr_run(avr);
+				ref_cyc = avr->cycle;
+				ref_pc = avr->pc;
+			} else if (mode == MODE_LIMIT10K) {
+				avr->run_cycle_limit = 10000;
+				avr_run(avr);
+			} else {
+				avr->run_cycle_limit = 1;
+				avr->run_cycle_count = 1;
+				avr_run_cycles(avr, 10000);
+			}
+			if (mode != MODE_LIMIT1 &&
+				(g_sc_tcb.fired != 1 || avr->run_cycle_limit != 1 ||
+				 avr->cycle != ref_cyc || avr->pc != ref_pc || avr->data[21] != 0))
+				fail("slice_continue limit=1 (mode=%d): fired=%d limit=%llu cyc=%llu(%llu) pc=%04x(%04x)",
+					 mode, g_sc_tcb.fired, (unsigned long long)avr->run_cycle_limit,
+					 (unsigned long long)avr->cycle, (unsigned long long)ref_cyc,
+					 avr->pc, ref_pc);
+			avr_terminate(avr);
+		}
+
+		/* c2: limit -> 420 (dynamic tracked_limit update inside slice_continue) */
+		a_init(A);
+		LDI(16, TCB_LIMIT_420);
+		STS(HOOK_CTRL, 16);
+		LDI(21, 0);
+		a_label(A, L_SPIN);
+		INC(21);
+		NOP();
+		RJMP(L_SPIN);
+		a_link(A);
+
+		avr_t * avr = sc_make_avr(A);
+		avr->run_cycle_limit = 10000;
+		avr_run(avr);
+		if (g_sc_tcb.fired != 1 || avr->run_cycle_limit != 420 ||
+			avr->cycle < 420 || avr->cycle > 425)
+			fail("slice_continue limit=420: fired=%d limit=%llu cyc=%llu",
+				 g_sc_tcb.fired, (unsigned long long)avr->run_cycle_limit,
+				 (unsigned long long)avr->cycle);
+		avr_terminate(avr);
+	}
+
+	/* (d) Timer callback setting avr->state = cpu_Sleeping (with I=0 -> cpu_Done) */
+	{
+		enum { L_SPIN = 1 };
+		asm_t prog, * A = &prog;
+		a_init(A);
+		CLI();
+		LDI(16, TCB_SLEEP_STATE);
+		STS(HOOK_CTRL, 16);
+		LDI(21, 0);
+		a_label(A, L_SPIN);
+		INC(21);
+		NOP();
+		RJMP(L_SPIN);
+		a_link(A);
+
+		avr_cycle_count_t ref_cyc = 0;
+		avr_flashaddr_t ref_pc = 0;
+		for (int mode = 0; mode < 3; mode++) {
+			avr_t * avr = sc_make_avr(A);
+			if (mode == MODE_LIMIT1) {
+				avr->run_cycle_limit = 1;
+				avr->run_cycle_count = 1;
+			} else if (mode == MODE_LIMIT10K) {
+				avr->run_cycle_limit = 10000;
+			} else {
+				avr->run_cycle_limit = 1;
+				avr->run_cycle_count = 1;
+			}
+			int calls = 0;
+			while (calls < 100 && avr->state == cpu_Running) {
+				if (mode == MODE_RUN_CYCLES)
+					avr_run_cycles(avr, 10000);
+				else
+					avr_run(avr);
+				calls++;
+			}
+			if (mode == MODE_LIMIT1) {
+				ref_cyc = avr->cycle;
+				ref_pc = avr->pc;
+			}
+			if (avr->state != cpu_Done || g_sc_tcb.fired != 1 ||
+				avr->cycle != ref_cyc || avr->pc != ref_pc || avr->data[21] != 0)
+				fail("slice_continue sleep_state (mode=%d): state=%d cyc=%llu(%llu) pc=%04x(%04x)",
+					 mode, avr->state, (unsigned long long)avr->cycle,
+					 (unsigned long long)ref_cyc, avr->pc, ref_pc);
+			avr_terminate(avr);
+		}
+
+		/* d2: timer callback sets cpu_Stopped AND raises pending IRQ with S_I=1;
+		 *     slice_continue MUST return before avr_service_interrupts(). */
+		enum { L_MAIN_D2 = 1, L_AFTER_D2, L_ISR_D2 };
+		a_init(A);
+		RJMP(L_MAIN_D2); NOP();
+		RJMP(L_ISR_D2); NOP(); /* vec_a (word 2) */
+		a_label(A, L_MAIN_D2);
+		LDI(16, 0x01); STS(HOOK_IE, 16);
+		SEI();
+		LDI(16, TCB_STOP_WITH_IRQ);
+		STS(HOOK_CTRL, 16);
+		a_label(A, L_AFTER_D2);
+		LDI(21, 0x77);
+		CLI();
+		SLEEP();
+		a_label(A, L_ISR_D2);
+		LDI(22, 0x99);
+		RETI();
+		a_link(A);
+
+		const avr_flashaddr_t exp_pc = (avr_flashaddr_t)(A->lbl[L_AFTER_D2] << 1);
+		avr_cycle_count_t d2_ref_cyc = 0;
+		for (int mode = 0; mode < 3; mode++) {
+			avr_t * avr = sc_make_avr(A);
+			memset(&g_custom, 0, sizeof(g_custom));
+			g_custom.vec_a.vector = 1;
+			g_custom.vec_a.enable.reg = HOOK_IE;
+			g_custom.vec_a.enable.bit = 0;
+			g_custom.vec_a.enable.mask = 1;
+			avr_register_vector(avr, &g_custom.vec_a);
+			if (mode == MODE_LIMIT1) {
+				avr->run_cycle_limit = 1;
+				avr->run_cycle_count = 1;
+				while (avr->state == cpu_Running)
+					avr_run(avr);
+				d2_ref_cyc = avr->cycle;
+			} else if (mode == MODE_LIMIT10K) {
+				avr->run_cycle_limit = 10000;
+				avr_run(avr);
+			} else {
+				avr->run_cycle_limit = 1;
+				avr->run_cycle_count = 1;
+				avr_run_cycles(avr, 10000);
+			}
+			if (avr->state != cpu_Stopped || g_sc_tcb.fired != 1 ||
+				avr->cycle != d2_ref_cyc || avr->pc != exp_pc ||
+				avr->data[21] != 0 || avr->data[22] != 0)
+				fail("slice_continue stop_with_irq (mode=%d): state=%d cyc=%llu(%llu) pc=%04x(%04x) r22=%02x",
+					 mode, avr->state, (unsigned long long)avr->cycle,
+					 (unsigned long long)d2_ref_cyc, avr->pc, exp_pc, avr->data[22]);
+			avr_terminate(avr);
+		}
+	}
+
+	/* (e) Timer callback registering an SRAM tracepoint inside slice_continue */
+	{
+		asm_t prog, * A = &prog;
+		a_init(A);
+		LDI(17, 0x99);
+		LDI(16, TCB_SRAM_TP);
+		STS(HOOK_CTRL, 16);
+		STS(0x0150, 17);
+		CLI();
+		SLEEP();
+		a_link(A);
+
+		avr_cycle_count_t ref_cyc = 0;
+		for (int mode = 0; mode < 3; mode++) {
+			avr_t * avr = sc_make_avr(A);
+			if (mode == MODE_LIMIT1) {
+				avr->run_cycle_limit = 1;
+				avr->run_cycle_count = 1;
+			} else if (mode == MODE_LIMIT10K) {
+				avr->run_cycle_limit = 10000;
+			} else {
+				avr->run_cycle_limit = 1;
+				avr->run_cycle_count = 1;
+			}
+			int calls = 0;
+			while (calls < 100 && avr->state == cpu_Running) {
+				if (mode == MODE_RUN_CYCLES)
+					avr_run_cycles(avr, 10000);
+				else
+					avr_run(avr);
+				calls++;
+			}
+			if (mode == MODE_LIMIT1)
+				ref_cyc = avr->cycle;
+			if (avr->state != cpu_Done || avr->cycle != ref_cyc ||
+				g_sc_tcb.fired != 1 || g_sc_tcb.tp_hits != 1 || g_sc_tcb.tp_val != 0x99)
+				fail("slice_continue sram_tp (mode=%d): state=%d cyc=%llu(%llu) hits=%d val=%02x",
+					 mode, avr->state, (unsigned long long)avr->cycle,
+					 (unsigned long long)ref_cyc, g_sc_tcb.tp_hits, g_sc_tcb.tp_val);
+			avr_terminate(avr);
+		}
+	}
+
+	/* (f) Hooked STS followed immediately by rjmp .-2 with S_I == 0 */
+	{
+		asm_t prog, * A = &prog;
+		a_init(A);
+		CLI();                  /* cycle 0 -> 1 */
+		LDI(16, TCB_NOOP);      /* cycle 1 -> 2 */
+		STS(HOOK_CTRL, 16);     /* cycle 2 -> 4; timer +1 fires in slice_continue at pc=rjmp */
+		RJMP_REL(-1);
+		a_link(A);
+
+		const avr_flashaddr_t rjmp_pc = (avr_flashaddr_t)((A->n - 1) << 1);
+		avr_cycle_count_t ref_cyc = 0;
+		for (int mode = 0; mode < 3; mode++) {
+			avr_t * avr = sc_make_avr(A);
+			if (mode == MODE_LIMIT1) {
+				avr->run_cycle_limit = 1;
+				avr->run_cycle_count = 1;
+			} else if (mode == MODE_LIMIT10K) {
+				avr->run_cycle_limit = 10000;
+			} else {
+				avr->run_cycle_limit = 1;
+				avr->run_cycle_count = 1;
+			}
+			int calls = 0;
+			while (calls < 100 && avr->state == cpu_Running) {
+				if (mode == MODE_RUN_CYCLES)
+					avr_run_cycles(avr, 10000);
+				else
+					avr_run(avr);
+				calls++;
+			}
+			if (mode == MODE_LIMIT1)
+				ref_cyc = avr->cycle;
+			if (avr->state != cpu_Done || g_sc_tcb.fired != 1 ||
+				avr->cycle != ref_cyc || avr->pc != rjmp_pc)
+				fail("slice_continue cli_rjmp (mode=%d): state=%d cyc=%llu(%llu) pc=%04x(%04x)",
+					 mode, avr->state, (unsigned long long)avr->cycle,
+					 (unsigned long long)ref_cyc, avr->pc, rjmp_pc);
+			avr_terminate(avr);
+		}
+	}
+
+	/* (g) Hooked STS as last instruction before flashend -> AVR_JIT_EXIT_CRASH after boundary */
+	{
+		asm_t head, tail, * A;
+		A = &head;
+		a_init(A);
+		LDI(16, TCB_NOOP);      /* cycle 0 -> 1 */
+		JMP_ABS(0x3ffe);        /* cycle 1 -> 4 (word 0x3ffe == byte 0x7ffc) */
+		a_link(A);
+
+		A = &tail;
+		a_init(A);
+		STS(HOOK_CTRL, 16);     /* 2 words (0x3ffe..0x3fff), next_pc = 0x8000 >= flashend */
+		a_link(A);
+
+		avr_cycle_count_t ref_cyc = 0;
+		for (int mode = 0; mode < 3; mode++) {
+			avr_t * avr = sc_make_avr(&head);
+			avr_loadcode(avr, (uint8_t *)tail.w, (uint32_t)(tail.n * sizeof(uint16_t)), 0x7ffc);
+			if (mode == MODE_LIMIT1) {
+				avr->run_cycle_limit = 1;
+				avr->run_cycle_count = 1;
+			} else if (mode == MODE_LIMIT10K) {
+				avr->run_cycle_limit = 10000;
+			} else {
+				avr->run_cycle_limit = 1;
+				avr->run_cycle_count = 1;
+			}
+			int calls = 0;
+			while (calls < 100 && avr->state == cpu_Running) {
+				if (mode == MODE_RUN_CYCLES)
+					avr_run_cycles(avr, 10000);
+				else
+					avr_run(avr);
+				calls++;
+			}
+			if (mode == MODE_LIMIT1)
+				ref_cyc = avr->cycle;
+			if (avr->state != cpu_Crashed || avr->pc != 0 ||
+				g_sc_tcb.fired != 1 || avr->cycle != ref_cyc ||
+				(mode != MODE_LIMIT1 && calls != 1))
+				fail("slice_continue crash_flashend (mode=%d): state=%d pc=%04x fired=%d cyc=%llu(%llu) calls=%d",
+					 mode, avr->state, avr->pc, g_sc_tcb.fired,
+					 (unsigned long long)avr->cycle, (unsigned long long)ref_cyc, calls);
+			avr_terminate(avr);
+		}
+	}
+
+	/* (h) Hooked STS landing at exact batch_end (48 == 48) inside slice_continue -> EXIT_RETURN */
+	{
+		enum { L_WAIT = 1 };
+		asm_t prog, * A = &prog;
+		a_init(A);
+		LDI(20, 15);            /* 1 cyc */
+		a_label(A, L_WAIT);
+		DEC(20);                /* 15 * 1 cyc */
+		BRNE(L_WAIT);           /* 14 * 2 + 1 cyc -> total 45 cyc */
+		LDI(16, TCB_LIMIT_48);  /* 46 */
+		STS(HOOK_CTRL, 16);     /* 46 -> 48; timer +1 sets limit=48 -> cycle(48) == batch_end(48) */
+		LDI(21, 0x55);          /* MUST NOT run in first batch */
+		INC(21);
+		RJMP_REL(-1);
+		a_link(A);
+
+		avr_t * avr = sc_make_avr(A);
+		avr->run_cycle_limit = 10000;
+		avr_run(avr);
+		if (avr->state != cpu_Running || avr->cycle != 48 ||
+			avr->run_cycle_limit != 48 || avr->data[21] != 0 || g_sc_tcb.fired != 1)
+			fail("slice_continue batch_end: state=%d cyc=%llu limit=%llu r21=%02x fired=%d",
+				 avr->state, (unsigned long long)avr->cycle,
+				 (unsigned long long)avr->run_cycle_limit,
+				 avr->data[21], g_sc_tcb.fired);
+		avr_terminate(avr);
+	}
+
+	/* (i) Timer callback attaching SPL IRQ inside slice_continue (fast_sp_now != jit->fast_sp) */
+	{
+		asm_t prog, * A = &prog;
+		a_init(A);
+		LDI(16, TCB_SPL_IRQ);
+		STS(HOOK_CTRL, 16);
+		PUSH(16);
+		POP(17);
+		CLI();
+		SLEEP();
+		a_link(A);
+
+		avr_cycle_count_t ref_cyc = 0;
+		int ref_irqs = 0;
+		for (int mode = 0; mode < 3; mode++) {
+			avr_t * avr = sc_make_avr(A);
+			if (mode == MODE_LIMIT1) {
+				avr->run_cycle_limit = 1;
+				avr->run_cycle_count = 1;
+			} else if (mode == MODE_LIMIT10K) {
+				avr->run_cycle_limit = 10000;
+			} else {
+				avr->run_cycle_limit = 1;
+				avr->run_cycle_count = 1;
+			}
+			int calls = 0;
+			while (calls < 100 && avr->state == cpu_Running) {
+				if (mode == MODE_RUN_CYCLES)
+					avr_run_cycles(avr, 10000);
+				else
+					avr_run(avr);
+				calls++;
+			}
+			if (mode == MODE_LIMIT1) {
+				ref_cyc = avr->cycle;
+				ref_irqs = g_sc_tcb.spl_irqs;
+			}
+			if (avr->state != cpu_Done || avr->cycle != ref_cyc ||
+				g_sc_tcb.fired != 1 || g_sc_tcb.spl_irqs != ref_irqs || ref_irqs < 2)
+				fail("slice_continue spl_irq (mode=%d): state=%d cyc=%llu(%llu) irqs=%d(%d)",
+					 mode, avr->state, (unsigned long long)avr->cycle,
+					 (unsigned long long)ref_cyc, g_sc_tcb.spl_irqs, ref_irqs);
+			avr_terminate(avr);
+		}
+	}
+
+	/* (j) Second-guard bailouts inside slice_continue: decode_cache, bin_trace, gdb */
+	{
+		static const uint8_t actions[3] = { TCB_DECODE_CACHE, TCB_BIN_TRACE, TCB_GDB };
+		for (int ai = 0; ai < 3; ai++) {
+			asm_t prog, * A = &prog;
+			a_init(A);
+			LDI(16, actions[ai]);
+			STS(HOOK_CTRL, 16);     /* cycle 1 -> 3; +1 timer fires in slice_continue */
+			LDI(21, 0x55);          /* must NOT run in first batch after guard2 bail */
+			CLI();
+			SLEEP();
+			a_link(A);
+
+			avr_t * avr = sc_make_avr(A);
+			avr->run_cycle_limit = 10000;
+			avr_run(avr);
+			if (g_sc_tcb.fired != 1)
+				fail("slice_continue guard2 (action=%d): fired=%d", actions[ai], g_sc_tcb.fired);
+#if !SIMAVR_USE_THREADED_CORE
+			if (actions[ai] == TCB_GDB)
+#endif
+			{
+				if (avr->cycle != 3 || avr->data[21] != 0)
+					fail("slice_continue guard2 (action=%d): cyc=%llu r21=%02x",
+						 actions[ai], (unsigned long long)avr->cycle, avr->data[21]);
+			}
+			if (actions[ai] == TCB_GDB)
+				avr->gdb = NULL;
+			avr_terminate(avr);
+		}
+	}
+
+	printf("sljit_slice_continue_callbacks: OK (mf1/reset/limit/sleep/tp/cli_rjmp/crash/batch_end/spl/guard2)\n");
+}
+
 int
 main(int argc, char ** argv)
 {
@@ -1851,6 +2748,10 @@ main(int argc, char ** argv)
 	test_io_reset_and_sram_tp_mid_batch();
 	test_spl_irq_mid_batch();
 	test_crash_pc_zero_in_batch();
+	test_sljit_midblock_reti_compile();
+	test_sljit_io_immediate_irq_continue();
+	test_sljit_reti_back_to_back_delay();
+	test_sljit_slice_continue_callbacks();
 	tests_success();
 	return 0;
 }

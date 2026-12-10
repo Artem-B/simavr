@@ -87,6 +87,7 @@ int _avr_push_addr(avr_t * avr, avr_flashaddr_t addr);
 const char * avr_regname(avr_t * avr, unsigned int reg);
 
 #if CONFIG_SIMAVR_TRACE
+#define _AVR_TRACE_ACTIVE(a) ((a)->trace)
 
 /*
  * DEBUG bits follow
@@ -129,6 +130,7 @@ void avr_dump_state(avr_t * avr);
 
 #else /* CONFIG_SIMAVR_TRACE */
 
+#define _AVR_TRACE_ACTIVE(a) (0)
 #define DUMP_STACK()
 #define DUMP_REG();
 

@@ -78,12 +78,17 @@
 #endif
 
 typedef struct jit_ctx_t {
-	avr_t *   avr;
-	uint8_t * data;
-	uint8_t * sreg;
-	void **   blocks;
-	void *    entry;
-	sljit_sw  rem;
+	avr_t *              avr;
+	uint8_t *            data;
+	uint8_t *            sreg;
+	void **              blocks;
+	void *               entry;
+	sljit_sw             rem;
+	uint32_t             exit_word;
+	avr_jit_run_args_t * args;
+#if !(defined SLJIT_64BIT_ARCHITECTURE && SLJIT_64BIT_ARCHITECTURE)
+	int64_t              rem_excess;
+#endif
 } jit_ctx_t;
 
 typedef sljit_uw (SLJIT_FUNC *jit_trampoline_fn)(jit_ctx_t * ctx);
@@ -105,6 +110,7 @@ typedef struct avr_jit_state_t {
 	uint32_t          reloc_cap;
 	jit_trampoline_fn trampoline;
 	void *            trampoline_code;
+	void *            slice_stub;
 	uint32_t          sram_store_min; /* lowest pure SRAM addr without register IRQs */
 	int               fast_sp;
 	int               executing;
@@ -304,25 +310,49 @@ static inline void emit_sub_rem(jit_emit_t * e, int32_t cyc) {
 		sljit_emit_op2(e->C, SLJIT_SUB, REG_REM, 0, REG_REM, 0, SLJIT_IMM, cyc);
 }
 
-static inline void emit_exit_word(jit_emit_t * e, uint32_t word_pc) {
+static inline int jit_fast_sp_now(const avr_t * avr) {
+	avr_io_addr_t sp_io = AVR_DATA_TO_IO(R_SPL);
+	return !avr->io[sp_io].w.c && !avr->io[sp_io].irq &&
+		   !avr->io[sp_io + 1].w.c && !avr->io[sp_io + 1].irq;
+}
+
+static inline void emit_store_ctx_field(struct sljit_compiler * C, sljit_s32 op,
+										sljit_sw offset, sljit_s32 src, sljit_s32 tmp) {
 #if defined(SLJIT_CONFIG_X86_32) && SLJIT_CONFIG_X86_32
-	sljit_emit_op1(e->C, SLJIT_MOV, SLJIT_R1, 0, REG_CTX, 0);
-	sljit_emit_op1(e->C, SLJIT_MOV, SLJIT_MEM1(SLJIT_R1), (sljit_sw)offsetof(jit_ctx_t, rem), REG_REM, 0);
+	sljit_emit_op1(C, SLJIT_MOV, tmp, 0, REG_CTX, 0);
+	sljit_emit_op1(C, op, SLJIT_MEM1(tmp), offset, src, 0);
 #else
-	sljit_emit_op1(e->C, SLJIT_MOV, SLJIT_MEM1(REG_CTX), (sljit_sw)offsetof(jit_ctx_t, rem), REG_REM, 0);
+	(void)tmp;
+	sljit_emit_op1(C, op, SLJIT_MEM1(REG_CTX), offset, src, 0);
 #endif
+}
+
+static inline void emit_load_ctx_field(struct sljit_compiler * C, sljit_s32 op,
+									   sljit_s32 dst, sljit_sw offset, sljit_s32 tmp) {
+#if defined(SLJIT_CONFIG_X86_32) && SLJIT_CONFIG_X86_32
+	sljit_emit_op1(C, SLJIT_MOV, tmp, 0, REG_CTX, 0);
+	sljit_emit_op1(C, op, dst, 0, SLJIT_MEM1(tmp), offset);
+#else
+	(void)tmp;
+	sljit_emit_op1(C, op, dst, 0, SLJIT_MEM1(REG_CTX), offset);
+#endif
+}
+
+static inline void emit_exit_word(jit_emit_t * e, uint32_t word_pc) {
+	emit_store_ctx_field(e->C, SLJIT_MOV, (sljit_sw)offsetof(jit_ctx_t, rem), REG_REM, SLJIT_R1);
 	sljit_emit_return(e->C, SLJIT_MOV, SLJIT_IMM, (sljit_sw)word_pc);
 }
 
 static inline void emit_exit_reg(jit_emit_t * e, sljit_s32 reg) {
-#if defined(SLJIT_CONFIG_X86_32) && SLJIT_CONFIG_X86_32
 	sljit_s32 tmp = (reg == SLJIT_R1) ? SLJIT_R2 : SLJIT_R1;
-	sljit_emit_op1(e->C, SLJIT_MOV, tmp, 0, REG_CTX, 0);
-	sljit_emit_op1(e->C, SLJIT_MOV, SLJIT_MEM1(tmp), (sljit_sw)offsetof(jit_ctx_t, rem), REG_REM, 0);
-#else
-	sljit_emit_op1(e->C, SLJIT_MOV, SLJIT_MEM1(REG_CTX), (sljit_sw)offsetof(jit_ctx_t, rem), REG_REM, 0);
-#endif
+	emit_store_ctx_field(e->C, SLJIT_MOV, (sljit_sw)offsetof(jit_ctx_t, rem), REG_REM, tmp);
 	sljit_emit_return(e->C, SLJIT_MOV, reg, 0);
+}
+
+static inline void emit_slice_exit_word(jit_emit_t * e, avr_jit_state_t * jit, uint32_t word_pc) {
+	sljit_emit_op1(e->C, SLJIT_MOV, SLJIT_R0, 0, SLJIT_IMM, (sljit_sw)word_pc);
+	struct sljit_jump * j = sljit_emit_jump(e->C, SLJIT_JUMP);
+	sljit_set_target(j, (sljit_uw)(uintptr_t)jit->slice_stub);
 }
 
 static inline void record_side_exit(jit_emit_t * e, struct sljit_jump * j,
@@ -1656,9 +1686,7 @@ static inline sljit_sw avr_jit_io_finish(avr_t * avr, avr_cycle_count_t cur,
 				  (avr->batch_tracked_limit
 					   ? avr->run_cycle_limit != avr->batch_tracked_limit
 					   : avr->run_cycle_limit <= 1)) ||
-#if CONFIG_SIMAVR_TRACE
-				 avr->trace ||
-#endif
+				 _AVR_TRACE_ACTIVE(avr) ||
 				 avr->bin_trace != NULL ||
 				 avr->sram_tracepoint_count != 0 ||
 				 avr->gdb != NULL ||
@@ -1806,13 +1834,14 @@ static void emit_io_call(jit_emit_t * e, sljit_sw fn_addr, uint32_t packed, uint
 	sljit_emit_op1(e->C, SLJIT_MOV, REG_REM, 0, SLJIT_RETURN_REG, 0);
 }
 
-static void emit_io_helper_call(jit_emit_t * e, sljit_sw fn_addr, uint32_t packed,
+static void emit_io_helper_call(jit_emit_t * e, avr_jit_state_t * jit,
+								sljit_sw fn_addr, uint32_t packed,
 								uint32_t pc_bytes, uint32_t tail_max_cyc, uint32_t next_word) {
 	emit_io_call(e, fn_addr, packed, pc_bytes);
 
 	struct sljit_jump * j_cont = sljit_emit_cmp(
 		e->C, SLJIT_SIG_GREATER, REG_REM, 0, SLJIT_IMM, (sljit_sw)tail_max_cyc);
-	emit_exit_word(e, next_word);
+	emit_slice_exit_word(e, jit, next_word);
 	sljit_set_label(j_cont, sljit_emit_label(e->C));
 }
 
@@ -1847,20 +1876,20 @@ static void emit_body_seq(jit_emit_t * e, avr_t * avr, avr_jit_state_t * jit,
 			if (seq[i].kind == JK_IN_IO || seq[i].kind == JK_LDS_IO) {
 				uint32_t addr = (seq[i].kind == JK_LDS_IO) ? seq[i].imm16 : seq[i].r;
 				uint32_t packed = addr | ((uint32_t)seq[i].d << 16) | cyc_b;
-				emit_io_helper_call(e, SLJIT_FUNC_ADDR(avr_jit_io_read),
+				emit_io_helper_call(e, jit, SLJIT_FUNC_ADDR(avr_jit_io_read),
 									packed, pc_b, seg_max, next_w);
 			} else if (seq[i].kind == JK_OUT_IO || seq[i].kind == JK_STS_IO) {
 				uint32_t addr = (seq[i].kind == JK_STS_IO) ? seq[i].imm16 : seq[i].r;
 				uint32_t packed = addr | ((uint32_t)seq[i].d << 16) | cyc_b;
-				emit_io_helper_call(e, SLJIT_FUNC_ADDR(avr_jit_io_write),
+				emit_io_helper_call(e, jit, SLJIT_FUNC_ADDR(avr_jit_io_write),
 									packed, pc_b, seg_max, next_w);
 			} else if (seq[i].kind == JK_WDR) {
-				emit_io_helper_call(e, SLJIT_FUNC_ADDR(avr_jit_wdr),
+				emit_io_helper_call(e, jit, SLJIT_FUNC_ADDR(avr_jit_wdr),
 									0, pc_b, seg_max, next_w);
 			} else {
 				uint32_t is_sbi = (seq[i].kind == JK_SBI_IO) ? 1u : 0u;
 				uint32_t packed = (uint32_t)seq[i].r | ((uint32_t)seq[i].imm16 << 16) | (is_sbi << 24);
-				emit_io_helper_call(e, SLJIT_FUNC_ADDR(avr_jit_io_rmw),
+				emit_io_helper_call(e, jit, SLJIT_FUNC_ADDR(avr_jit_io_rmw),
 									packed, pc_b, seg_max, next_w);
 			}
 			cyc_so_far = 0;
@@ -2649,7 +2678,7 @@ static void compile_block(avr_t * avr, avr_jit_state_t * jit, jit_emit_t * e,
 
 	/* Entry guard failure and out-of-line slow-path stubs */
 	sljit_set_label(j_exit_entry, sljit_emit_label(e->C));
-	emit_exit_word(e, start_word);
+	emit_slice_exit_word(e, jit, start_word);
 	flush_side_exits(e);
 }
 
@@ -2686,7 +2715,10 @@ static void jit_add_reloc(avr_jit_state_t * jit, sljit_uw jump_addr,
 	jit->reloc_count++;
 }
 
-static jit_trampoline_fn jit_build_trampoline(void ** code_out) {
+static void * SLJIT_FUNC avr_jit_slice_continue(avr_t * avr, sljit_uw word_pc,
+												sljit_sw rem, jit_ctx_t * ctx);
+
+static jit_trampoline_fn jit_build_trampoline(void ** code_out, void ** slice_stub_out) {
 	struct sljit_compiler * C = sljit_create_compiler(NULL);
 	if (!C)
 		return NULL;
@@ -2702,11 +2734,43 @@ static jit_trampoline_fn jit_build_trampoline(void ** code_out) {
 	sljit_emit_op1(C, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R1), (sljit_sw)offsetof(jit_ctx_t, entry));
 	sljit_emit_ijump(C, SLJIT_JUMP, SLJIT_R0, 0);
 
+	/*
+	 * Shared slice-boundary stub: entered via jump with SLJIT_R0 = word_pc,
+	 * REG_REM = current rem.
+	 *   - REG_REM > 0: store ctx->rem and return word_pc (normal tail exit).
+	 *   - REG_REM <= 0: call avr_jit_slice_continue(avr, word_pc, rem, ctx);
+	 *     if non-NULL, reload REG_REM from ctx->rem and jump directly into the
+	 *     next compiled block; otherwise return ctx->exit_word.
+	 */
+	struct sljit_label * lbl_slice = sljit_emit_label(C);
+	struct sljit_jump * j_slice_end = sljit_emit_cmp(
+		C, SLJIT_SIG_LESS_EQUAL, REG_REM, 0, SLJIT_IMM, 0);
+	emit_store_ctx_field(C, SLJIT_MOV, (sljit_sw)offsetof(jit_ctx_t, rem), REG_REM, SLJIT_R1);
+	sljit_emit_return(C, SLJIT_MOV, SLJIT_R0, 0);
+
+	sljit_set_label(j_slice_end, sljit_emit_label(C));
+	sljit_emit_op1(C, SLJIT_MOV, SLJIT_R1, 0, SLJIT_R0, 0);
+	sljit_emit_op1(C, SLJIT_MOV, SLJIT_R0, 0, REG_AVR, 0);
+	sljit_emit_op1(C, SLJIT_MOV, SLJIT_R2, 0, REG_REM, 0);
+	sljit_emit_op1(C, SLJIT_MOV, SLJIT_R3, 0, REG_CTX, 0);
+	sljit_emit_icall(C, SLJIT_CALL, SLJIT_ARGS4(P, P, W, W, P),
+					 SLJIT_IMM, SLJIT_FUNC_ADDR(avr_jit_slice_continue));
+	struct sljit_jump * j_exit = sljit_emit_cmp(C, SLJIT_EQUAL, SLJIT_RETURN_REG, 0, SLJIT_IMM, 0);
+	emit_load_ctx_field(C, SLJIT_MOV, REG_REM, (sljit_sw)offsetof(jit_ctx_t, rem), SLJIT_R1);
+	sljit_emit_ijump(C, SLJIT_JUMP, SLJIT_RETURN_REG, 0);
+
+	sljit_set_label(j_exit, sljit_emit_label(C));
+	emit_load_ctx_field(C, SLJIT_MOV_U32, SLJIT_R0, (sljit_sw)offsetof(jit_ctx_t, exit_word), SLJIT_R1);
+	sljit_emit_return(C, SLJIT_MOV, SLJIT_R0, 0);
+
 	void * code = sljit_generate_code(C, 0, NULL);
-	sljit_free_compiler(C);
-	if (!code)
+	if (!code) {
+		sljit_free_compiler(C);
 		return NULL;
+	}
 	*code_out = code;
+	*slice_stub_out = (void *)(uintptr_t)sljit_get_label_addr(lbl_slice);
+	sljit_free_compiler(C);
 	return (jit_trampoline_fn)(uintptr_t)code;
 }
 
@@ -2717,8 +2781,8 @@ static avr_jit_state_t * jit_init(avr_t * avr) {
 	uint32_t fw = (avr->flashend + 1) >> 1;
 	jit->blocks = calloc(fw + 1, sizeof(void *));
 	jit->head.block_tried = calloc(fw + 1, 1);
-	jit->trampoline = jit_build_trampoline(&jit->trampoline_code);
-	if (!jit->blocks || !jit->head.block_tried || !jit->trampoline) {
+	jit->trampoline = jit_build_trampoline(&jit->trampoline_code, &jit->slice_stub);
+	if (!jit->blocks || !jit->head.block_tried || !jit->trampoline || !jit->slice_stub) {
 		if (jit->trampoline_code)
 			sljit_free_code(jit->trampoline_code, NULL);
 		free(jit->blocks);
@@ -2730,9 +2794,7 @@ static avr_jit_state_t * jit_init(avr_t * avr) {
 	}
 	jit->head.flash_words = fw;
 
-	avr_io_addr_t sp_io = AVR_DATA_TO_IO(R_SPL);
-	jit->fast_sp = !avr->io[sp_io].w.c && !avr->io[sp_io].irq &&
-				   !avr->io[sp_io + 1].w.c && !avr->io[sp_io + 1].irq;
+	jit->fast_sp = jit_fast_sp_now(avr);
 	jit->sram_store_min = (uint32_t)avr->ioend + 1;
 	for (uint32_t a = avr->ioend + 1; a < (uint32_t)(MAX_IOs + 32) && a <= avr->ramend; a++) {
 		if (avr->io[AVR_DATA_TO_IO(a)].irq) {
@@ -2840,6 +2902,128 @@ static void jit_compile_from(avr_t * avr, avr_jit_state_t * jit, uint32_t start_
 	}
 }
 
+/*
+ * Direct in-JIT slice-boundary continuation called from jit->slice_stub when
+ * REG_REM <= 0. Maintains exact parity with slice_done in sim_core_fast.c.
+ * Returns the next compiled block address to jump directly into (updating
+ * ctx->rem), or NULL to exit the trampoline with ctx->exit_word / ctx->exit_mode.
+ */
+static void * SLJIT_FUNC avr_jit_slice_continue(avr_t * avr, sljit_uw word_pc,
+												sljit_sw rem, jit_ctx_t * ctx) {
+	avr_jit_state_t * jit = (avr_jit_state_t *)avr->jit_state;
+	if (unlikely(!ctx->args || !avr->batch_end_cycle || _AVR_TRACE_ACTIVE(avr))) {
+		ctx->rem = rem;
+		ctx->exit_word = (uint32_t)word_pc;
+		if (ctx->args)
+			ctx->args->exit_mode = AVR_JIT_EXIT_NORMAL;
+		return NULL;
+	}
+
+	avr->pc = (avr_flashaddr_t)(word_pc << 1);
+	avr->cycle = avr->jit_end_cycle - (avr_cycle_count_t)(int64_t)rem;
+
+	avr_cycle_count_t prev_cycle = avr->cycle;
+	if (avr->cycle >= avr->next_timer_cycle)
+		avr_cycle_timer_process(avr);
+	if (unlikely(avr->batch_end_cycle == 0 || avr->cycle < prev_cycle))
+		goto exit_return;
+
+	if (unlikely(!avr->sreg[S_I] && avr->state == cpu_Running &&
+				 avr->pc <= avr->flashend && JMP_TO_SELF(avr))) {
+		_avr_gracefully_quit(avr, "rjmp .-2 with interrupts off");
+		goto exit_return;
+	}
+
+	if (unlikely(avr->state != cpu_Running))
+		goto exit_return;
+
+	if (avr->interrupt_state) {
+		if (unlikely(avr->interrupt_state < 0)) {
+			if (likely(avr->sreg[S_I])) {
+				if (++avr->interrupt_state == 0)
+					avr->interrupt_state = (int8_t)avr_has_pending_interrupts(avr);
+			}
+		} else if (likely(avr->sreg[S_I])) {
+			avr_service_interrupts(avr);
+		}
+	}
+
+	if (unlikely(avr->state != cpu_Running || avr->gdb != NULL ||
+				 _AVR_TRACE_ACTIVE(avr) || avr->bin_trace != NULL ||
+				 avr->decode_cache != ctx->args->decode_cache ||
+				 avr->sram_tracepoint_count != 0 ||
+				 jit_fast_sp_now(avr) != jit->fast_sp ||
+				 avr->run_cycle_limit <= 1))
+		goto exit_return;
+
+	if (unlikely(avr->batch_tracked_limit &&
+				 avr->run_cycle_limit != avr->batch_tracked_limit)) {
+		avr->batch_tracked_limit = avr->run_cycle_limit;
+		avr_cycle_count_t new_end = ctx->args->batch_start + avr->batch_tracked_limit;
+		if (new_end < ctx->args->batch_start)
+			new_end = UINT64_MAX - 1;
+		avr->batch_end_cycle = new_end;
+	}
+
+	if (avr->cycle >= avr->batch_end_cycle)
+		goto exit_return;
+
+	if (unlikely(avr->pc >= avr->flashend)) {
+		ctx->rem = 0;
+#if !(defined SLJIT_64BIT_ARCHITECTURE && SLJIT_64BIT_ARCHITECTURE)
+		ctx->rem_excess = 0;
+#endif
+		jit->deadline_changed = 1;
+		ctx->exit_word = avr->pc >> 1;
+		ctx->args->exit_mode = AVR_JIT_EXIT_CRASH;
+		return NULL;
+	}
+
+	avr_cycle_count_t raw_rem = _avr_batch_slice_cycles(avr, avr->batch_end_cycle);
+	if (unlikely(raw_rem > (1ULL << 60)))
+		raw_rem = (1ULL << 60);
+	avr->run_cycle_count = raw_rem;
+
+	int64_t next_rem = (int64_t)raw_rem;
+#if !(defined SLJIT_64BIT_ARCHITECTURE && SLJIT_64BIT_ARCHITECTURE)
+	int64_t next_excess = 0;
+	if (next_rem > 0x3fffffffLL) {
+		next_excess = next_rem - 0x3fffffffLL;
+		next_rem = 0x3fffffffLL;
+	}
+	ctx->rem_excess = next_excess;
+#endif
+	avr->jit_end_cycle = avr->cycle + (avr_cycle_count_t)next_rem;
+	jit->deadline_changed = 0;
+	ctx->rem = (sljit_sw)next_rem;
+
+	uint32_t new_w = avr->pc >> 1;
+	ctx->exit_word = new_w;
+
+	if (likely(!jit->pending_invalidate && next_rem > 2 && new_w < jit->head.flash_words)) {
+		void * blk = jit->blocks[new_w];
+		if (unlikely(!blk && jit->head.block_tried[new_w] == 0)) {
+			jit_compile_from(avr, jit, new_w);
+			blk = jit->blocks[new_w];
+		}
+		if (likely(blk != NULL))
+			return blk;
+	}
+
+	ctx->args->exit_mode = AVR_JIT_EXIT_INTERP;
+	return NULL;
+
+exit_return:
+	ctx->rem = 0;
+#if !(defined SLJIT_64BIT_ARCHITECTURE && SLJIT_64BIT_ARCHITECTURE)
+	ctx->rem_excess = 0;
+#endif
+	jit->deadline_changed = 1;
+	ctx->exit_word = avr->pc >> 1;
+	ctx->args->exit_mode = AVR_JIT_EXIT_RETURN;
+	return NULL;
+}
+
 void avr_jit_invalidate(avr_t * avr) {
 	avr_jit_state_t * jit = (avr_jit_state_t *)avr->jit_state;
 	if (!jit)
@@ -2860,7 +3044,11 @@ void avr_jit_invalidate(avr_t * avr) {
 	avr->jit_state = NULL;
 }
 
-uint32_t avr_jit_run(avr_t * avr, uint32_t start_word, int64_t * rem_io) {
+uint32_t avr_jit_run(avr_t * avr, uint32_t start_word, int64_t * rem_io,
+					 avr_jit_run_args_t * args) {
+	if (args)
+		args->exit_mode = AVR_JIT_EXIT_NORMAL;
+
 	avr_jit_state_t * jit = (avr_jit_state_t *)avr->jit_state;
 	if (unlikely(!jit)) {
 		jit = jit_init(avr);
@@ -2891,18 +3079,50 @@ uint32_t avr_jit_run(avr_t * avr, uint32_t start_word, int64_t * rem_io) {
 #endif
 
 	jit_ctx_t ctx = {
-		.avr    = avr,
-		.data   = avr->data,
-		.sreg   = avr->sreg,
-		.blocks = jit->blocks,
-		.entry  = entry,
-		.rem    = (sljit_sw)rem_in,
+		.avr       = avr,
+		.data      = avr->data,
+		.sreg      = avr->sreg,
+		.blocks    = jit->blocks,
+		.entry     = entry,
+		.rem       = (sljit_sw)rem_in,
+		.exit_word = start_word,
+		.args      = args,
+#if !(defined SLJIT_64BIT_ARCHITECTURE && SLJIT_64BIT_ARCHITECTURE)
+		.rem_excess = rem_excess,
+#endif
 	};
 
 	jit->deadline_changed = 0;
-	jit->executing = 1;
-	uint32_t exit_word = (uint32_t)jit->trampoline(&ctx);
-	jit->executing = 0;
+	uint32_t exit_word;
+	for (;;) {
+		if (args)
+			args->exit_mode = AVR_JIT_EXIT_NORMAL;
+		jit->executing = 1;
+		exit_word = (uint32_t)jit->trampoline(&ctx);
+		jit->executing = 0;
+
+		if (unlikely(jit->pending_invalidate))
+			break;
+
+		if ((!args || args->exit_mode == AVR_JIT_EXIT_NORMAL) &&
+			ctx.rem > 2 &&
+			exit_word < jit->head.flash_words &&
+			jit->head.block_tried[exit_word] == 0) {
+			jit_compile_from(avr, jit, exit_word);
+			if (jit->blocks[exit_word]) {
+				ctx.entry = jit->blocks[exit_word];
+#if !(defined SLJIT_64BIT_ARCHITECTURE && SLJIT_64BIT_ARCHITECTURE)
+				if (jit->deadline_changed) {
+					ctx.rem_excess = 0;
+					jit->deadline_changed = 0;
+				}
+#endif
+				continue;
+			}
+		}
+		break;
+	}
+
 	int deadline_changed = jit->deadline_changed;
 	(void)deadline_changed;
 
@@ -2910,9 +3130,9 @@ uint32_t avr_jit_run(avr_t * avr, uint32_t start_word, int64_t * rem_io) {
 		avr_jit_invalidate(avr);
 
 #if !(defined SLJIT_64BIT_ARCHITECTURE && SLJIT_64BIT_ARCHITECTURE)
-	if (rem_excess > 0 && !deadline_changed) {
-		*rem_io = (int64_t)ctx.rem + rem_excess;
-		avr->jit_end_cycle += (avr_cycle_count_t)rem_excess;
+	if (ctx.rem_excess > 0 && !deadline_changed) {
+		*rem_io = (int64_t)ctx.rem + ctx.rem_excess;
+		avr->jit_end_cycle += (avr_cycle_count_t)ctx.rem_excess;
 	} else {
 		*rem_io = (int64_t)ctx.rem;
 	}

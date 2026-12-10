@@ -69,10 +69,21 @@
 #define TWI_NO_STATE               0xF8  // No relevant state information available;
 #define TWI_BUS_ERROR              0x00  // Bus error due to an illegal START or STOP condition
 
+/*
+ * TWI trace messages are emitted at LOG_TRACE and cost little unless
+ * enabled: AVR_LOG skips argument evaluation below the avr->log level, and
+ * the inline trace_irq() only calls the cold formatter when LOG_TRACE is on.
+ * Building with -DAVR_TWI_DEBUG=0 compiles out trace_irq() and the
+ * AVR_TRACE calls wrapped in #if AVR_TWI_DEBUG; the remaining unconditional
+ * AVR_TRACE calls stay, filtered at run time.
+ */
+#ifndef AVR_TWI_DEBUG
 #define AVR_TWI_DEBUG 1
+#endif
 
 #if AVR_TWI_DEBUG
-static uint32_t trace_irq(avr_t *avr, int in, uint32_t v)
+static __attribute__((cold, noinline)) void
+_trace_irq_log(avr_t *avr, int in, uint32_t v)
 {
 	avr_twi_msg_irq_t  msg;
 	char               buf[32];
@@ -95,9 +106,18 @@ static uint32_t trace_irq(avr_t *avr, int in, uint32_t v)
 	if (cp > buf)
 		--cp;
 	*cp = 0;
-	AVR_TRACE(avr, "%s IRQ state %#02x (%s) addr %#02x data %#02x\n",
-			  in ? "Sending" : "Received", msg.u.twi.msg, buf,
-			  msg.u.twi.addr, msg.u.twi.data);
+	/* level already checked by trace_irq(): call the logger directly */
+	avr_global_logger(avr, LOG_TRACE,
+			"%s IRQ state %#02x (%s) addr %#02x data %#02x\n",
+			in ? "Sending" : "Received", msg.u.twi.msg, buf,
+			msg.u.twi.addr, msg.u.twi.data);
+}
+
+static inline __attribute__((always_inline)) uint32_t
+trace_irq(avr_t *avr, int in, uint32_t v)
+{
+	if (unlikely(AVR_LOG_ENABLED(avr, LOG_TRACE)))
+		_trace_irq_log(avr, in, v);
 	return v;
 }
 #endif
@@ -121,7 +141,7 @@ avr_twi_irq_msg(
 #if AVR_TWI_DEBUG
 #define AVR_TWI_IRQ_MSG(a, b, c) trace_irq(avr, 1, avr_twi_irq_msg(a, b, c))
 #else
-#define AVR_TWI_IRQ_MSG(a, b, c) avr_twi_irq_msg(a, b, c))
+#define AVR_TWI_IRQ_MSG(a, b, c) avr_twi_irq_msg(a, b, c)
 #endif
 
 static inline void

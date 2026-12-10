@@ -70,6 +70,7 @@ typedef struct avr_binlog_ring_slot_t {
 struct avr_binlog_t {
 	avr_t *			avr;
 	avr_logger_p	prev_logger;
+	uint8_t			prev_unfiltered;	/* avr_global_logger_unfiltered at open */
 	int				mirror_level;
 	avr_cwriter_t	cw;
 	int				header_written;
@@ -627,9 +628,11 @@ avr_binlog_open(
 
 	avr_logger_p prev = avr_global_logger_get();
 	bl->prev_logger = (prev == _avr_binlog_logger) ? NULL : prev;
+	bl->prev_unfiltered = avr_global_logger_unfiltered;
 	_active_binlog = bl;
 	avr->binlog = bl;
-	avr_global_logger_set(_avr_binlog_logger);
+	/* _avr_binlog_logger drops avr->log < level itself, like std_logger */
+	avr_global_logger_set_level_filtered(_avr_binlog_logger);
 	return bl;
 }
 
@@ -680,7 +683,11 @@ avr_binlog_close(struct avr_t * avr)
 
 	if (_active_binlog == bl) {
 		_active_binlog = NULL;
-		avr_global_logger_set(bl->prev_logger);
+		/* restore the previous logger with its original filtering mode */
+		if (bl->prev_unfiltered)
+			avr_global_logger_set(bl->prev_logger);
+		else
+			avr_global_logger_set_level_filtered(bl->prev_logger);
 	}
 
 	if (bl->cw.fp) {

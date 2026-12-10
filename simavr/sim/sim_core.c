@@ -24,6 +24,9 @@
 #include <stdio.h>
 #include <string.h>
 #include <ctype.h>
+#ifndef SIMAVR_INTERNAL
+#define SIMAVR_INTERNAL	// exported avr_core_watch_* wrappers rely on the inline fast paths
+#endif
 #include "sim_avr.h"
 #include "sim_core.h"
 #include "sim_trace.h"
@@ -243,7 +246,7 @@ void _call_sram_irqs(avr_t *avr, uint16_t addr) {
 	}
 }
 
-void avr_core_watch_write(avr_t *avr, uint16_t addr, uint8_t v)
+void _avr_core_watch_write_slow(avr_t *avr, uint16_t addr, uint8_t v)
 {
 	if (unlikely(addr > avr->ramend)) {
 		uint16_t ramstart = avr->ioend + 1;
@@ -281,7 +284,7 @@ void avr_core_watch_write(avr_t *avr, uint16_t addr, uint8_t v)
 		_call_sram_irqs(avr, addr);
 }
 
-uint8_t avr_core_watch_read(avr_t *avr, uint16_t addr)
+uint8_t _avr_core_watch_read_slow(avr_t *avr, uint16_t addr)
 {
 	if (unlikely(addr > avr->ramend)) {
 		uint16_t ramstart = avr->ioend + 1;
@@ -301,6 +304,20 @@ uint8_t avr_core_watch_read(avr_t *avr, uint16_t addr)
 
 //	_call_register_irqs(avr, addr);
 	return avr->data[addr];
+}
+
+/*
+ * Exported library symbols (ABI). The parentheses keep the SIMAVR_INTERNAL
+ * function-like macros in sim_avr.h from renaming these definitions.
+ */
+void (avr_core_watch_write)(avr_t *avr, uint16_t addr, uint8_t v)
+{
+	_avr_core_watch_write_inline(avr, addr, v);
+}
+
+uint8_t (avr_core_watch_read)(avr_t *avr, uint16_t addr)
+{
+	return _avr_core_watch_read_inline(avr, addr);
 }
 
 /*
@@ -407,7 +424,7 @@ static inline void _avr_set_ram(avr_t * avr, uint16_t addr, uint8_t v)
 					simavr_font.red, avr->pc, addr, simavr_font.normal);
 		}
 	}
-	avr_core_watch_write(avr, addr, v);
+	_avr_core_watch_write_slow(avr, addr, v);
 }
 
 void _avr_set_ram_slow(avr_t * avr, uint16_t addr, uint8_t v)
@@ -441,6 +458,8 @@ uint8_t _avr_get_ram_slow(avr_t * avr, uint16_t addr)
 		}
 #endif
 	}
+	/* only gdb read-watchpoint check for SREG, r0-r31 and IO handlers
+	 * that don't call avr_core_watch_read() themselves */
 	return avr_core_watch_read(avr, addr);
 }
 

@@ -112,10 +112,58 @@ enum {
 };
 
 
+/*
+ * Non-zero when the installed global logger wants every message regardless
+ * of avr->log (i.e. a custom logger set with avr_global_logger_set()).
+ * Zero while the default std_logger, or a logger that applies the same
+ * avr->log filtering itself (see avr_global_logger_set_level_filtered()),
+ * is installed. Maintained by sim_avr.c; read by AVR_LOG_ENABLED().
+ */
+extern uint8_t avr_global_logger_unfiltered;
+
+#ifdef __GNUC__
+
+# ifndef likely
+#  define likely(x) __builtin_expect(!!(x), 1)
+# endif
+
+# ifndef unlikely
+#  define unlikely(x) __builtin_expect(!!(x), 0)
+# endif
+
+#else /* ! __GNUC__ */
+
+# ifndef likely
+#  define likely(x) x
+# endif
+
+# ifndef unlikely
+#  define unlikely(x) x
+# endif
+
+#endif /* __GNUC__ */
+
+/*
+ * True when a message at `level` for `avr` would reach the global logger.
+ * Mirrors std_logger's filter (!avr || avr->log >= level). `avr` may be
+ * NULL; both arguments are evaluated once. Use it to skip expensive
+ * formatting work done before an AVR_LOG call.
+ * (_avr_log_enabled() is defined after struct avr_t below.)
+ */
+#define AVR_LOG_ENABLED(avr, level) _avr_log_enabled((avr), (level))
+
+/*
+ * Evaluates `avr` and `level` exactly once; the format arguments are only
+ * evaluated (and avr_global_logger only called) when the message passes
+ * AVR_LOG_ENABLED().
+ */
 #ifndef AVR_LOG
 #define AVR_LOG(avr, level, ...) \
 	do { \
-		avr_global_logger(avr, level, __VA_ARGS__); \
+		struct avr_t * const avr_log_avr_ = (avr); \
+		const int avr_log_level_ = (level); \
+		if (unlikely(_avr_log_enabled(avr_log_avr_, avr_log_level_))) \
+			avr_global_logger(avr_log_avr_, avr_log_level_, __VA_ARGS__); \
 	} while(0)
 #endif
 #define AVR_TRACE(avr, ... ) \
@@ -436,6 +484,15 @@ typedef struct avr_t {
 	void *				binlog;				// optional structured binary AVR_LOG (sim_log)
 } avr_t;
 
+/* See AVR_LOG_ENABLED() above. */
+static inline int
+_avr_log_enabled(
+		const struct avr_t * avr,
+		int level)
+{
+	return avr_global_logger_unfiltered || !avr || avr->log >= level;
+}
+
 
 // this is a static constructor for each of the AVR devices
 typedef struct avr_kind_t {
@@ -534,6 +591,60 @@ avr_core_watch_read(
 		avr_t *avr,
 		uint16_t addr);
 
+#ifdef SIMAVR_INTERNAL
+/*
+ * Full (cold path) implementations: address wrapping, gdb watchpoints,
+ * IO register IRQ fanout, SRAM tracepoints and AVR_STACK_WATCH checks.
+ */
+void
+_avr_core_watch_write_slow(
+		avr_t *avr,
+		uint16_t addr,
+		uint8_t v);
+uint8_t
+_avr_core_watch_read_slow(
+		avr_t *avr,
+		uint16_t addr);
+
+/*
+ * Inline fast paths for the accessors above, used by simavr's own sources.
+ * The exported avr_core_watch_write()/avr_core_watch_read() symbols stay
+ * available for library users (and via (avr_core_watch_write)(...)).
+ */
+static inline void
+_avr_core_watch_write_inline(
+		avr_t *avr,
+		uint16_t addr,
+		uint8_t v)
+{
+#if !AVR_STACK_WATCH
+	if (likely(addr <= avr->ramend && !avr->gdb &&
+			!avr->sram_tracepoint_count &&
+			!(addr >= 32 && addr < MAX_IOs + 32 &&
+			  avr->io[AVR_DATA_TO_IO(addr)].irq))) {
+		avr->data[addr] = v;
+		return;
+	}
+#endif
+	_avr_core_watch_write_slow(avr, addr, v);
+}
+
+static inline uint8_t
+_avr_core_watch_read_inline(
+		avr_t *avr,
+		uint16_t addr)
+{
+	if (likely(addr <= avr->ramend && !avr->gdb))
+		return avr->data[addr];
+	return _avr_core_watch_read_slow(avr, addr);
+}
+
+#define avr_core_watch_write(avr, addr, v) \
+	_avr_core_watch_write_inline((avr), (addr), (v))
+#define avr_core_watch_read(avr, addr) \
+	_avr_core_watch_read_inline((avr), (addr))
+#endif /* SIMAVR_INTERNAL */
+
 // called when the core has detected a crash somehow.
 // this might activate gdb server
 void
@@ -565,6 +676,14 @@ avr_global_logger_set(
 /* Gets the current global logger function */
 avr_logger_p
 avr_global_logger_get(void);
+/*
+ * Same as avr_global_logger_set(), for a logger that drops messages with
+ * avr && avr->log < level itself (exactly like the default logger). AVR_LOG
+ * then skips the call and argument evaluation for filtered messages.
+ */
+void
+avr_global_logger_set_level_filtered(
+		avr_logger_p logger);
 #endif
 
 /*
@@ -602,28 +721,6 @@ const char *avr_where(avr_t *avr);
 
 #include "sim_io.h"
 #include "sim_regbit.h"
-
-#ifdef __GNUC__
-
-# ifndef likely
-#  define likely(x) __builtin_expect(!!(x), 1)
-# endif
-
-# ifndef unlikely
-#  define unlikely(x) __builtin_expect(!!(x), 0)
-# endif
-
-#else /* ! __GNUC__ */
-
-# ifndef likely
-#  define likely(x) x
-# endif
-
-# ifndef unlikely
-#  define unlikely(x) x
-# endif
-
-#endif /* __GNUC__ */
 
 #endif /*__SIM_AVR_H__*/
 

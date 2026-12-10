@@ -56,6 +56,8 @@ std_logger(
 		const char * format,
 		va_list ap);
 static avr_logger_p _avr_global_logger = std_logger;
+/* keep default visibility (no -Bsymbolic) so app-side AVR_LOG reads the live flag */
+uint8_t avr_global_logger_unfiltered = 0;
 
 void
 avr_global_logger(
@@ -76,6 +78,16 @@ avr_global_logger_set(
 		avr_logger_p logger)
 {
 	_avr_global_logger = logger ? logger : std_logger;
+	/* custom loggers may want messages above avr->log: never pre-filter */
+	avr_global_logger_unfiltered = _avr_global_logger != std_logger;
+}
+
+void
+avr_global_logger_set_level_filtered(
+		avr_logger_p logger)
+{
+	_avr_global_logger = logger ? logger : std_logger;
+	avr_global_logger_unfiltered = 0;
 }
 
 avr_logger_p

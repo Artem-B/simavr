@@ -39,6 +39,9 @@
 
 #include "sim_core_decl.h"
 
+// Cycles one avr_run() may batch when not single-stepping (see main()).
+#define RUN_AVR_CYCLE_LIMIT 10000
+
 static void
 display_usage(
 	const char * app)
@@ -455,6 +458,20 @@ main(
 	if (gdb) {
 		avr->state = cpu_Stopped;
 		avr_gdb_init(avr);
+	}
+
+	/*
+	 * Let each avr_run() batch up to RUN_AVR_CYCLE_LIMIT cycles. gdb needs
+	 * one instruction per avr_run() to step and stop on breakpoints, and -t
+	 * dumps the core state once per avr_run(), so both keep the default of 1.
+	 */
+	int single_step = gdb;
+#ifdef CONFIG_SIMAVR_TRACE
+	single_step |= trace;
+#endif
+	if (!single_step) {
+		avr->run_cycle_limit = RUN_AVR_CYCLE_LIMIT;
+		avr->run_cycle_count = 1;
 	}
 
 	signal(SIGINT, sig_int);

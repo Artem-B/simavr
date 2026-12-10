@@ -2095,6 +2095,20 @@ static void emit_term(jit_emit_t * e, avr_t * avr, avr_jit_state_t * jit,
 	switch (term->kind) {
 		case JK_RJMP:
 		case JK_JMP:
+			if (term->kind == JK_RJMP && term->target == term->pc_word) {
+				/*
+				 * "rjmp .-2" with interrupts off: leave before it, so the
+				 * interpreter runs one iteration and returns, and the run
+				 * loop quits on that cycle (JMP_TO_SELF()).
+				 */
+				sljit_emit_op1(e->C, SLJIT_MOV32_U8, SLJIT_R0, 0,
+						SLJIT_MEM1(REG_SREG), S_I);
+				struct sljit_jump * j_ie = sljit_emit_cmp(e->C, SLJIT_NOT_EQUAL,
+						SLJIT_R0, 0, SLJIT_IMM, 0);
+				emit_sub_rem(e, (int32_t)cyc_so_far);
+				emit_exit_word(e, term->pc_word);
+				sljit_set_label(j_ie, sljit_emit_label(e->C));
+			}
 			emit_sub_rem(e, (int32_t)(cyc_so_far + term->cycles));
 			emit_jump_target(e, jit, work, work_tail, term->target);
 			break;

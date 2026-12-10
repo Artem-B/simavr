@@ -46,16 +46,6 @@ _timer_get_ocr(
 }
 
 static uint16_t
-_timer_get_comp_ocr(
-		struct avr_t * avr,
-		avr_timer_comp_p comp)
-{
-	int ocrh = comp->r_ocrh;
-	return avr->data[comp->r_ocr] |
-		(ocrh ? (avr->data[ocrh] << 8) : 0);
-}
-
-static uint16_t
 _timer_get_tcnt(
 		avr_timer_t * p)
 {
@@ -70,6 +60,187 @@ _timer_get_icr(
 	return p->io.avr->data[p->r_icr] |
 				(p->r_tcnth ? (p->io.avr->data[p->r_icrh] << 8) : 0);
 }
+
+/*
+ * Lazy scheduling
+ *
+ * A compare match or overflow whose only effect is to set a TIFR flag that is
+ * already set changes nothing the firmware or a hook can see. Such events are
+ * not scheduled:
+ * - a "quiet" comparator (avr_timer_comp_quiet()) is not armed, and an armed
+ *   comparator stops re-arming itself once it fires while quiet. A clear flag
+ *   is not quiet, so the match still fires once and latches OCFx on time.
+ * - the tov cycle timer stops (tov_lazy) once the overflow and everything it
+ *   drives is quiet. tov_base then stays at the last overflow that ran, and
+ *   _avr_timer_get_current_tcnt() wraps the elapsed time into the period.
+ * Writes that can make an event observable again (TIFR, TIMSK, TCCR, OCR and
+ * TCNT) call avr_timer_rearm(), which re-arms the cycle timers on the same
+ * period boundaries.
+ * This needs an internal clock (the external and asynchronous clocks keep a
+ * per-overflow phase accumulator) and write hooks on every register that holds
+ * an enable or COM bit (lazy_state, resolved by avr_timer_reset()).
+ * Not re-arm triggers: hooks added to the vector IRQs, and log level changes,
+ * after the timer went lazy.
+ *
+ * Armed comparators (lazy mode only) are periodic: they re-schedule themselves
+ * one period later instead of being re-armed by avr_timer_tov().
+ */
+static avr_cycle_count_t avr_timer_tov(struct avr_t * avr, avr_cycle_count_t when, void * param);
+static avr_cycle_count_t avr_timer_compa(struct avr_t * avr, avr_cycle_count_t when, void * param);
+static avr_cycle_count_t avr_timer_compb(struct avr_t * avr, avr_cycle_count_t when, void * param);
+static avr_cycle_count_t avr_timer_compc(struct avr_t * avr, avr_cycle_count_t when, void * param);
+static void avr_timer_reset(avr_io_t * port);
+
+static const avr_cycle_timer_t avr_timer_comp_timers[AVR_TIMER_COMP_COUNT] =
+	{ avr_timer_compa, avr_timer_compb, avr_timer_compc };
+
+static inline int
+avr_timer_lazy_capable(
+		avr_timer_t * p)
+{
+	return p->lazy_state == AVR_TIMER_LAZY_ENABLED &&
+		!(p->ext_clock_flags & (AVR_TIMER_EXTCLK_FLAG_TN | AVR_TIMER_EXTCLK_FLAG_AS2));
+}
+
+/* 1 if avr_raise_interrupt(@v) now has no observable effect */
+static int
+avr_timer_vector_quiet(
+		avr_t * avr,
+		avr_int_vector_t * v)
+{
+	if (!v->vector)
+		return 1;	// avr_raise_interrupt() ignores it
+	// trace prints; a pending vector clears its flag when serviced; an
+	// enabled vector becomes pending
+	if (v->trace || v->pending || avr_regbit_get(avr, v->enable))
+		return 0;
+	if (v->raised.reg && !avr_regbit_get(avr, v->raised))
+		return 0;	// the flag would latch
+	// avr_regbit_set() writes through avr_core_watch_write(), which fires
+	// AVR_IOMEM_IRQ_ALL, gdb watchpoints and SRAM tracepoints even when
+	// the flag bit is already 1
+	if (v->raised.reg >= 32 && v->raised.reg < 32 + MAX_IOs &&
+			(avr->gdb || avr->sram_tracepoint_count ||
+			 avr->io[AVR_DATA_TO_IO(v->raised.reg)].irq))
+		return 0;
+	// avr_raise_interrupt() raises the pending IRQs again on every call
+	return !v->irq[AVR_INT_IRQ_PENDING].hook &&
+		!avr->interrupts.irq[AVR_INT_IRQ_PENDING].hook;
+}
+
+/* 1 if a compare match of comp[compi] now has no observable effect */
+static int
+avr_timer_comp_quiet(
+		avr_timer_t * p,
+		int compi)
+{
+	avr_t * avr = p->io.avr;
+
+	// COM == 0: OCnx is disconnected and avr_timer_comp() raises no output
+	// IRQ (so the IRQ connecting TIMER_IRQ_OUT_COMP to the pin never fires).
+	return !avr_regbit_get(avr, p->comp[compi].com) &&
+		!AVR_LOG_ENABLED(avr, LOG_TRACE) &&	// avr_timer_comp() logs every match
+		avr_timer_vector_quiet(avr, &p->comp[compi].interrupt);
+}
+
+/* 1 if the tov cycle timer can stop (lazy mode only) */
+static int
+avr_timer_tov_quiet(
+		avr_timer_t * p)
+{
+	avr_t * avr = p->io.avr;
+
+	if (p->mode.top == avr_timer_wgm_reg_ocra ||
+			p->wgm_op_mode_kind == avr_timer_wgm_ctc)
+		return 0;	// OCRA defines TOP: its match is part of every period
+	if (!avr_timer_vector_quiet(avr, &p->overflow))
+		return 0;
+	for (int compi = 0; compi < AVR_TIMER_COMP_COUNT; compi++) {
+		avr_timer_comp_t * c = &p->comp[compi];
+
+		if (!c->comp_cycles)
+			continue;
+		if (avr_regbit_get(avr, c->com))
+			return 0;	// PWM output changes at BOTTOM, avr_timer_comp_on_tov()
+		if (c->comp_cycles >= p->tov_cycles && !avr_timer_comp_quiet(p, compi))
+			return 0;	// OCR == TOP matches from avr_timer_tov()
+	}
+	return 1;
+}
+
+/* A lazy tov leaves tov_base at the last overflow it ran: move it to the
+ * start of the current period. */
+static void
+avr_timer_sync_tov_base(
+		avr_timer_t * p)
+{
+	if (!p->tov_lazy || !p->tov_cycles)
+		return;
+	uint64_t elapsed = p->io.avr->cycle - p->tov_base;
+	if (elapsed >= p->tov_cycles)
+		p->tov_base += elapsed - elapsed % p->tov_cycles;
+}
+
+/*
+ * Arm the comparators in @mask that are not armed and not quiet, at their
+ * match in the current period if that is not before @not_before (avr->cycle or
+ * avr->cycle + 1), else at their match in the next period.
+ * All arithmetic is relative to tov_base: a TCNT write early after reset puts
+ * tov_base before cycle 0, where it wraps, and elapsed is folded modulo
+ * tov_cycles if tov_base is more than a period behind.
+ */
+static void
+avr_timer_arm_comps(
+		avr_timer_t * p,
+		uint8_t mask,
+		avr_cycle_count_t not_before)
+{
+	avr_t * avr = p->io.avr;
+	if (p->tov_cycles <= 1)
+		return;
+	avr_cycle_count_t elapsed = avr->cycle - p->tov_base;
+	if (elapsed >= p->tov_cycles)
+		elapsed %= p->tov_cycles;
+	avr_cycle_count_t first = elapsed + (not_before - avr->cycle);
+
+	for (int compi = 0; compi < AVR_TIMER_COMP_COUNT; compi++) {
+		uint8_t bit = 1 << compi;
+		uint64_t cc = p->comp[compi].comp_cycles;
+
+		if (!(mask & bit) || (p->comp_armed & bit) || !cc ||
+				cc >= p->tov_cycles || avr_timer_comp_quiet(p, compi))
+			continue;
+		avr_cycle_count_t delta = cc - elapsed;
+		if (cc < first)	// passed: elapsed - cc < tov_cycles
+			delta += p->tov_cycles;
+		avr_cycle_timer_register(avr, delta,
+				avr_timer_comp_timers[compi], p);
+		p->comp_armed |= bit;
+	}
+}
+
+/*
+ * Called after a write that can make a lazy overflow or compare match
+ * observable: re-arm the cycle timers on the current period boundaries.
+ * A match at the current cycle has already passed.
+ */
+static void
+avr_timer_rearm(
+		avr_timer_t * p)
+{
+	avr_t * avr = p->io.avr;
+
+	if (p->tov_cycles <= 1 || !avr_timer_lazy_capable(p))
+		return;
+	avr_timer_sync_tov_base(p);
+	if (p->tov_lazy && !avr_timer_tov_quiet(p)) {
+		p->tov_lazy = 0;
+		avr_cycle_timer_register(avr,
+				p->tov_base + p->tov_cycles - avr->cycle, avr_timer_tov, p);
+	}
+	avr_timer_arm_comps(p, 0xff, avr->cycle + 1);
+}
+
 static avr_cycle_count_t
 avr_timer_comp(
 		avr_timer_t *p,
@@ -152,13 +323,41 @@ avr_timer_comp_on_tov(
 	}
 }
 
+/* comparator cycle timer */
+static avr_cycle_count_t
+avr_timer_comp_timer(
+		avr_timer_t * p,
+		avr_cycle_count_t when,
+		uint8_t compi)
+{
+	uint8_t bit = 1 << compi;
+	uint8_t periodic = p->comp_armed & bit;
+	uint8_t gen = p->sched_gen;
+
+	p->comp_armed &= ~bit;
+	avr_cycle_count_t next = avr_timer_comp(p, when, compi, 1);
+	if (!periodic)
+		return next;	// one-shot, re-armed by avr_timer_tov()
+	// an IRQ hook that ran from avr_timer_comp() re-armed this comparator,
+	// or rescheduled the timer (stopped it, or moved its phase)
+	if ((p->comp_armed & bit) || p->sched_gen != gen)
+		return 0;
+	avr_timer_comp_t * c = &p->comp[compi];
+	if (c->comp_cycles && c->comp_cycles < p->tov_cycles &&
+			avr_timer_lazy_capable(p) && !avr_timer_comp_quiet(p, compi)) {
+		p->comp_armed |= bit;
+		return when + p->tov_cycles;
+	}
+	return 0;
+}
+
 static avr_cycle_count_t
 avr_timer_compa(
 		struct avr_t * avr,
 		avr_cycle_count_t when,
 		void * param)
 {
-	return avr_timer_comp((avr_timer_t*)param, when, AVR_TIMER_COMPA, 1);
+	return avr_timer_comp_timer((avr_timer_t*)param, when, AVR_TIMER_COMPA);
 }
 
 static avr_cycle_count_t
@@ -167,7 +366,7 @@ avr_timer_compb(
 		avr_cycle_count_t when,
 		void * param)
 {
-	return avr_timer_comp((avr_timer_t*)param, when, AVR_TIMER_COMPB, 1);
+	return avr_timer_comp_timer((avr_timer_t*)param, when, AVR_TIMER_COMPB);
 }
 
 static avr_cycle_count_t
@@ -176,7 +375,7 @@ avr_timer_compc(
 		avr_cycle_count_t when,
 		void * param)
 {
-	return avr_timer_comp((avr_timer_t*)param, when, AVR_TIMER_COMPC, 1);
+	return avr_timer_comp_timer((avr_timer_t*)param, when, AVR_TIMER_COMPC);
 }
 
 static void
@@ -206,9 +405,6 @@ avr_timer_irq_ext_clock(
 
 	p->ext_clock_flags |= AVR_TIMER_EXTCLK_FLAG_STARTED;
 
-	static const avr_cycle_timer_t dispatch[AVR_TIMER_COMP_COUNT] =
-		{ avr_timer_compa, avr_timer_compb, avr_timer_compc };
-
 	int overflow = 0;
 	/**
 	  *
@@ -226,7 +422,7 @@ avr_timer_irq_ext_clock(
 				continue; // ocra used to define TOP
 		}
 		if (p->comp[compi].comp_cycles && (p->tov_base == p->comp[compi].comp_cycles)) {
-				dispatch[compi](avr, avr->cycle, param);
+				avr_timer_comp(p, avr->cycle, compi, 1);
 			if (p->wgm_op_mode_kind == avr_timer_wgm_ctc)
 				p->tov_base = 0;
 		}
@@ -302,6 +498,7 @@ avr_timer_tov(
 {
 	avr_timer_t * p = (avr_timer_t *)param;
 	int start = p->tov_base == 0;
+	uint8_t gen = p->sched_gen;
 
 	avr_cycle_count_t next = when;
 	if (((p->ext_clock_flags & (AVR_TIMER_EXTCLK_FLAG_AS2 | AVR_TIMER_EXTCLK_FLAG_TN)) != 0)
@@ -320,22 +517,72 @@ avr_timer_tov(
 		avr_raise_interrupt(avr, &p->overflow);
 	p->tov_base = when;
 
-	static const avr_cycle_timer_t dispatch[AVR_TIMER_COMP_COUNT] =
-		{ avr_timer_compa, avr_timer_compb, avr_timer_compc };
+	int lazy = avr_timer_lazy_capable(p);
 
 	for (int compi = 0; compi < AVR_TIMER_COMP_COUNT; compi++) {
-		if (p->comp[compi].comp_cycles) {
-			if (p->comp[compi].comp_cycles < p->tov_cycles && p->comp[compi].comp_cycles >= (avr->cycle - when)) {
-				avr_timer_comp_on_tov(p, when, compi);
-				avr_cycle_timer_register(avr,
-					p->comp[compi].comp_cycles - (avr->cycle - next),
-					dispatch[compi], p);
-			} else if (p->tov_cycles == p->comp[compi].comp_cycles && !start)
-				dispatch[compi](avr, when, param);
-		}
-	}
+		uint8_t bit = 1 << compi;
+		uint64_t cc = p->comp[compi].comp_cycles;
 
+		if (!cc)
+			continue;
+		if (cc < p->tov_cycles) {
+			if (cc >= (avr->cycle - when)) {	// match still ahead in this period
+				avr_timer_comp_on_tov(p, when, compi);
+				if (!lazy)
+					avr_cycle_timer_register(avr,
+						cc - (avr->cycle - next),
+						avr_timer_comp_timers[compi], p);
+				else
+					avr_timer_arm_comps(p, bit, avr->cycle);
+			} else if (p->comp_armed & bit) {
+				// this overflow ran after the match: like the one-shot
+				// timers did, skip the match in this period
+				avr_cycle_timer_register(avr, when + cc + p->tov_cycles - avr->cycle,
+						avr_timer_comp_timers[compi], p);
+			}
+		} else if (p->tov_cycles == cc && !start)
+			avr_timer_comp(p, when, compi, 1);
+	}
+	if (p->sched_gen != gen)
+		return 0;	// an IRQ hook rescheduled the timer: it owns the cycle timers
+
+	if (lazy && !start && avr_timer_tov_quiet(p)) {
+		// stop; comparators whose match passed this period go periodic now
+		p->tov_lazy = 1;
+		// a late overflow (a multi-cycle instruction over a short period)
+		// can leave avr->cycle past this period
+		avr_timer_sync_tov_base(p);
+		avr_timer_arm_comps(p, 0xff, avr->cycle);
+		return 0;
+	}
 	return next + p->tov_cycles;
+}
+
+/*
+ * Start the cycle timers for a period starting at @base, the phase of
+ * the counter: arm the comparators, and the tov timer unless it is lazy.
+ */
+static void
+avr_timer_start_period(
+		avr_timer_t * p,
+		avr_cycle_count_t base)
+{
+	avr_t * avr = p->io.avr;
+	uint8_t gen = p->sched_gen;
+
+	// calling it once, with tov_base == 0 tells it to arm the A/B/C timers if needed
+	p->tov_base = 0;
+	avr_timer_tov(avr, base, p);
+	if (p->sched_gen != gen || p->tov_cycles <= 1)
+		return;	// an IRQ hook rescheduled or stopped the timer
+	if (avr_timer_lazy_capable(p) && avr_timer_tov_quiet(p)) {
+		p->tov_lazy = 1;
+		// @base can be a period or more back (TOP shrunk, see
+		// avr_timer_reconfigure())
+		avr_timer_sync_tov_base(p);
+		avr_timer_arm_comps(p, 0xff, avr->cycle);
+	} else
+		avr_cycle_timer_register(avr, p->tov_cycles - (avr->cycle - base), avr_timer_tov, p);
 }
 
 static uint16_t
@@ -343,20 +590,27 @@ _avr_timer_get_current_tcnt(
 		avr_timer_t * p)
 {
 	avr_t * avr = p->io.avr;
-	if (!(p->ext_clock_flags & (AVR_TIMER_EXTCLK_FLAG_TN | AVR_TIMER_EXTCLK_FLAG_AS2)) ||
-			(p->ext_clock_flags & AVR_TIMER_EXTCLK_FLAG_VIRT)
-			) {
-		if (p->tov_cycles) {
-			uint64_t when = avr->cycle - p->tov_base;
+	uint8_t ext = p->ext_clock_flags & (AVR_TIMER_EXTCLK_FLAG_TN | AVR_TIMER_EXTCLK_FLAG_AS2);
 
-			return (when * (((uint32_t)p->tov_top)+1)) / p->tov_cycles;
-		}
+	if (!p->tov_cycles) {
+		if (ext && !(p->ext_clock_flags & AVR_TIMER_EXTCLK_FLAG_VIRT) && p->tov_top)
+			return p->tov_base;	// clocked from the Tn pin: tov_base counts
+		return 0;
 	}
-	else {
-		if (p->tov_top)
-			return p->tov_base;
+	uint64_t when = avr->cycle - p->tov_base;
+	uint32_t period = (uint32_t)p->tov_top + 1;
+	if (!ext) {
+		// tov_cycles == cs_div_value * period
+		uint64_t ticks = when >> p->cs_div_shift;
+		if (ticks >= period)	// lazy tov: tov_base is in an earlier period
+			ticks = (period & (period - 1)) ? ticks % period : ticks & (period - 1);
+		return ticks;
 	}
-	return 0;
+	if (!(p->ext_clock_flags & AVR_TIMER_EXTCLK_FLAG_VIRT))
+		return p->tov_top ? p->tov_base : 0;
+	if (when >= p->tov_cycles)
+		when %= p->tov_cycles;
+	return (when * period) / p->tov_cycles;
 }
 
 static uint8_t
@@ -383,14 +637,18 @@ avr_timer_cancel_all_cycle_timers(
 		avr_timer_t *timer,
 		const uint8_t clear_timers)
 {
-	static const avr_cycle_timer_t comp_timers[AVR_TIMER_COMP_COUNT] =
-		{ avr_timer_compa, avr_timer_compb, avr_timer_compc };
-
-	if (timer->tov_cycles > 1)
-		avr_cycle_timer_cancel(avr, avr_timer_tov, timer);
+	if (timer->tov_cycles > 1) {
+		if (timer->tov_lazy)	// a lazy tov has no cycle timer
+			avr_timer_sync_tov_base(timer);
+		else
+			avr_cycle_timer_cancel(avr, avr_timer_tov, timer);
+	}
 	for (int compi = 0; compi < AVR_TIMER_COMP_COUNT; compi++)
-		if (timer->comp[compi].comp_cycles)
-			avr_cycle_timer_cancel(avr, comp_timers[compi], timer);
+		if (timer->comp[compi].comp_cycles || (timer->comp_armed & (1 << compi)))
+			avr_cycle_timer_cancel(avr, avr_timer_comp_timers[compi], timer);
+	timer->comp_armed = 0;
+	timer->tov_lazy = 0;
+	timer->sched_gen++;
 
 	if (clear_timers) {
 		for (int compi = 0; compi < AVR_TIMER_COMP_COUNT; compi++)
@@ -432,11 +690,8 @@ avr_timer_tcnt_write(
 		//	printf("%s-%c %d/%d -- cycles %d/%d\n", __FUNCTION__, p->name, tcnt, p->tov_top, (uint32_t)cycles, (uint32_t)p->tov_cycles);
 
 		// this reset the timers bases to the new base
-		if (p->tov_cycles > 1) {
-			avr_cycle_timer_register(avr, p->tov_cycles - cycles, avr_timer_tov, p);
-			p->tov_base = 0;
-			avr_timer_tov(avr, avr->cycle - cycles, p);
-		}
+		if (p->tov_cycles > 1)
+			avr_timer_start_period(p, avr->cycle - cycles);
 
 		//	tcnt = ((avr->cycle - p->tov_base) * p->tov_top) / p->tov_cycles;
 		//	printf("%s-%c new tnt derive to %d\n", __FUNCTION__, p->name, tcnt);
@@ -502,6 +757,8 @@ avr_timer_configure(
 		if (!p->comp[compi].r_ocr)
 			continue;
 		uint32_t ocr = _timer_get_ocr(p, compi);
+		p->comp_ocr[compi] = ocr;
+		p->comp_ocr_valid |= 1 << compi;
 		//uint32_t comp_cycles = clock * (ocr + 1);
 		uint32_t comp_cycles;
 		if (virt_ext_clock)
@@ -534,18 +791,10 @@ avr_timer_configure(
 	if (!use_ext_clock || virt_ext_clock) {
 		if (p->tov_cycles > 1) {
 			if (reset) {
-				avr_cycle_timer_register(avr, p->tov_cycles, avr_timer_tov, p);
-				// calling it once, with when == 0 tells it to arm the A/B/C timers if needed
-				p->tov_base = 0;
-				avr_timer_tov(avr, avr->cycle, p);
+				avr_timer_start_period(p, avr->cycle);
 				p->phase_accumulator = 0.0f;
-			} else {
-				uint64_t orig_tov_base = p->tov_base;
-				avr_cycle_timer_register(avr, p->tov_cycles - (avr->cycle - orig_tov_base), avr_timer_tov, p);
-				// calling it once, with when == 0 tells it to arm the A/B/C timers if needed
-				p->tov_base = 0;
-				avr_timer_tov(avr, orig_tov_base, p);
-			}
+			} else
+				avr_timer_start_period(p, p->tov_base);
 		}
 	} else {
 		if (reset)
@@ -575,45 +824,100 @@ avr_timer_configure(
 
 }
 
+/* TOP for the current mode, from the registers; 0 if the mode is unsupported */
+static int
+avr_timer_get_top(
+		avr_timer_t * p,
+		uint32_t * top)
+{
+	switch (p->wgm_op_mode_kind) {
+		case avr_timer_wgm_normal:
+		case avr_timer_wgm_fc_pwm:
+		case avr_timer_wgm_none:
+			*top = p->wgm_op_mode_size;
+			return 1;
+		case avr_timer_wgm_ctc:
+			*top = _timer_get_ocr(p, AVR_TIMER_COMPA);
+			return 1;
+		case avr_timer_wgm_pwm:
+			*top = (p->mode.top == avr_timer_wgm_reg_ocra) ?
+				_timer_get_ocr(p, AVR_TIMER_COMPA) : _timer_get_icr(p);
+			return 1;
+		case avr_timer_wgm_fast_pwm:
+			*top = (p->mode.top == avr_timer_wgm_reg_icr) ? _timer_get_icr(p) :
+				(uint16_t)p->wgm_op_mode_size;
+			return 1;
+	}
+	return 0;
+}
+
 static void
 avr_timer_reconfigure(
 		avr_timer_t * p, uint8_t reset)
 {
 	avr_t * avr = p->io.avr;
+	uint32_t top;
 
-	// cancel everything
+	// cancel everything (syncs tov_base if lazy, preserving phase when !reset)
 	avr_timer_cancel_all_cycle_timers(avr, p, 1);
 
-	switch (p->wgm_op_mode_kind) {
-		case avr_timer_wgm_normal:
-			avr_timer_configure(p, p->cs_div_value, p->wgm_op_mode_size, reset);
-			break;
-		case avr_timer_wgm_fc_pwm:
-			avr_timer_configure(p, p->cs_div_value, p->wgm_op_mode_size, reset);
-			break;
-		case avr_timer_wgm_ctc: {
-			avr_timer_configure(p, p->cs_div_value, _timer_get_ocr(p, AVR_TIMER_COMPA), reset);
-		}	break;
-		case avr_timer_wgm_pwm: {
-			uint16_t top = (p->mode.top == avr_timer_wgm_reg_ocra) ?
-				_timer_get_ocr(p, AVR_TIMER_COMPA) : _timer_get_icr(p);
-			avr_timer_configure(p, p->cs_div_value, top, reset);
-		}	break;
-		case avr_timer_wgm_fast_pwm: {
-			uint16_t top =
-				(p->mode.top == avr_timer_wgm_reg_icr) ? _timer_get_icr(p) :
-				p->wgm_op_mode_size;
-			avr_timer_configure(p, p->cs_div_value, top, reset);
-		}	break;
-		case avr_timer_wgm_none:
-			avr_timer_configure(p, p->cs_div_value, p->wgm_op_mode_size, reset);
-			break;
-		default: {
-			uint8_t mode = avr_regbit_get_array(avr, p->wgm, ARRAY_SIZE(p->wgm));
-			AVR_LOG(avr, LOG_WARNING, "TIMER: %s-%c unsupported timer mode wgm=%d (%d)\n",
-					__FUNCTION__, p->name, mode, p->mode.kind);
-		}
+	if (avr_timer_get_top(p, &top))
+		avr_timer_configure(p, p->cs_div_value, top, reset);
+	else {
+		uint8_t mode = avr_regbit_get_array(avr, p->wgm, ARRAY_SIZE(p->wgm));
+		AVR_LOG(avr, LOG_WARNING, "TIMER: %s-%c unsupported timer mode wgm=%d (%d)\n",
+				__FUNCTION__, p->name, mode, p->mode.kind);
 	}
+}
+
+/*
+ * OCRn of comp[compi] was written. Reconfigure only when the value in use
+ * changes: OCRnH has no write hook, so the value before this low-byte write
+ * already holds the new high byte. When only a non-TOP comparator changes,
+ * update just that comparator, as avr_timer_reconfigure(p, 0) would.
+ */
+static void
+avr_timer_ocr_changed(
+		avr_timer_t * p,
+		int compi)
+{
+	avr_t * avr = p->io.avr;
+	uint8_t bit = 1 << compi;
+	uint16_t ocr = _timer_get_ocr(p, compi);
+	uint32_t top;
+
+	if ((p->comp_ocr_valid & bit) && p->comp_ocr[compi] == ocr)
+		return;
+	if (!(p->comp_ocr_valid & bit) || p->tov_cycles <= 1 || p->trace ||
+			!avr_timer_lazy_capable(p) ||
+			(compi == AVR_TIMER_COMPA &&
+				(p->mode.top == avr_timer_wgm_reg_ocra ||
+				 p->wgm_op_mode_kind == avr_timer_wgm_ctc)) ||
+			!avr_timer_get_top(p, &top) || (uint16_t)top != p->tov_top) {
+		// TOP changes (OCRA, or ICR written before this OCR): full reconfigure
+		avr_timer_reconfigure(p, 0);
+		return;
+	}
+
+	avr_timer_comp_t * c = &p->comp[compi];
+	avr_timer_sync_tov_base(p);
+	if (c->comp_cycles || (p->comp_armed & bit))
+		avr_cycle_timer_cancel(avr, avr_timer_comp_timers[compi], p);
+	p->comp_armed &= ~bit;
+	p->comp_ocr[compi] = ocr;
+	c->comp_cycles = ocr <= p->tov_top ? p->cs_div_value * (ocr + 1) : 0;
+
+	// what avr_timer_tov() does for the period start, as reconfigure did
+	// (skip other comparators whose match already fired on this cycle)
+	uint64_t elapsed = avr->cycle - p->tov_base;
+	for (int ci = 0; ci < AVR_TIMER_COMP_COUNT; ci++) {
+		uint64_t cc = p->comp[ci].comp_cycles;
+		if (cc && cc < p->tov_cycles &&
+				(ci == compi ? cc >= elapsed : cc > elapsed))
+			avr_timer_comp_on_tov(p, p->tov_base, ci);
+	}
+	avr_timer_arm_comps(p, bit, avr->cycle);
+	avr_timer_rearm(p);	// the change can make the overflow observable
 }
 
 static void
@@ -625,35 +929,28 @@ avr_timer_write_ocr(
 {
 	avr_timer_comp_p comp = (avr_timer_comp_p)param;
 	avr_timer_t *timer = comp->timer;
-	uint16_t oldv;
+	int compi = comp - timer->comp;
 
-	/* check to see if the OCR values actually changed */
-	oldv = _timer_get_comp_ocr(avr, comp);
 	avr_core_watch_write(avr, addr, v);
 
 	switch (timer->wgm_op_mode_kind) {
 		case avr_timer_wgm_normal:
-			avr_timer_reconfigure(timer, 0);
-			break;
 		case avr_timer_wgm_fc_pwm:	// OCR is not used here
-			avr_timer_reconfigure(timer, 0);
-			break;
 		case avr_timer_wgm_ctc:
-			avr_timer_reconfigure(timer, 0);
+			avr_timer_ocr_changed(timer, compi);
 			break;
 		case avr_timer_wgm_pwm:
 			if (timer->mode.top != avr_timer_wgm_reg_ocra) {
 				avr_raise_irq(timer->io.irq + TIMER_IRQ_OUT_PWM0, _timer_get_ocr(timer, AVR_TIMER_COMPA));
 			} else {
-				avr_timer_reconfigure(timer, 0); // if OCRA is the top, reconfigure needed
+				avr_timer_ocr_changed(timer, compi); // if OCRA is the top, reconfigure needed
 			}
 			avr_raise_irq(timer->io.irq + TIMER_IRQ_OUT_PWM1, _timer_get_ocr(timer, AVR_TIMER_COMPB));
 			if (sizeof(timer->comp)>2)
 				avr_raise_irq(timer->io.irq + TIMER_IRQ_OUT_PWM2, _timer_get_ocr(timer, AVR_TIMER_COMPC));
 			break;
 		case avr_timer_wgm_fast_pwm:
-			if (oldv != _timer_get_comp_ocr(avr, comp))
-				avr_timer_reconfigure(timer, 0);
+			avr_timer_ocr_changed(timer, compi);
 			avr_raise_irq(timer->io.irq + TIMER_IRQ_OUT_PWM0,
 					_timer_get_ocr(timer, AVR_TIMER_COMPA));
 			avr_raise_irq(timer->io.irq + TIMER_IRQ_OUT_PWM1,
@@ -696,6 +993,7 @@ avr_timer_write(
 	/* cs */
 		if (new_cs == 0) {
 			p->cs_div_value = 0;		// reset prescaler
+			p->cs_div_shift = 0;
 			// cancel everything
 			avr_timer_cancel_all_cycle_timers(avr, p, 1);
 
@@ -710,9 +1008,11 @@ avr_timer_write(
 				&& (p->cs_div[new_cs] == AVR_TIMER_EXTCLK_CHOOSE)) {
 			// Special case: external clock source chosen, prescale divider irrelevant.
 			p->cs_div_value = 1;
+			p->cs_div_shift = 0;
 			p->ext_clock_flags |= AVR_TIMER_EXTCLK_FLAG_TN | (new_cs & AVR_TIMER_EXTCLK_FLAG_EDGE);
 		} else {
-			p->cs_div_value = 1 << p->cs_div[new_cs];
+			p->cs_div_shift = p->cs_div[new_cs];
+			p->cs_div_value = 1u << p->cs_div_shift;
 			if (new_as2) {
 				//p->cs_div_value = (uint32_t)((uint64_t)avr->frequency * (1 << p->cs_div[new_cs]) / 32768);
 				p->ext_clock_flags |= AVR_TIMER_EXTCLK_FLAG_AS2 | AVR_TIMER_EXTCLK_FLAG_EDGE;
@@ -725,7 +1025,8 @@ avr_timer_write(
 		p->wgm_op_mode_size = (1 << p->mode.size) - 1;
 
 		avr_timer_reconfigure(p, 1);
-	}
+	} else
+		avr_timer_rearm(p);	// a COM change can make the timer observable
 }
 
 /*
@@ -776,6 +1077,52 @@ avr_timer_write_pending(
 			avr_clear_interrupt(avr, &p->comp[compi].interrupt);
 		}
 	}
+	avr_timer_rearm(p);	// a cleared flag latches again on the next event
+}
+
+/*
+ * Write hook on the registers holding this timer's enable, flag and COM bits
+ * that no other timer handler watches (see avr_timer_watch_reg()). One hook
+ * per register re-arms every timer, as a TIMSK can be shared.
+ */
+static void
+avr_timer_write_observed(
+		struct avr_t * avr,
+		avr_io_addr_t addr,
+		uint8_t v,
+		void * param)
+{
+	avr_core_watch_write(avr, addr, v);
+	for (avr_io_t * io = avr->io_port; io; io = io->next)
+		if (io->reset == avr_timer_reset)
+			avr_timer_rearm((avr_timer_t *)io);
+}
+
+/* 1 if writes to @reg re-arm @p, hooking it if needed */
+static int
+avr_timer_watch_reg(
+		avr_timer_t * p,
+		avr_io_addr_t reg)
+{
+	avr_t * avr = p->io.avr;
+
+	if (!reg)
+		return 1;
+	// avr_timer_write() and avr_timer_write_pending() re-arm this timer
+	for (int i = 0; i < 4; i++)
+		if (reg == p->wgm[i].reg || reg == p->cs[i].reg)
+			return 1;
+	if (reg == p->as2.reg || reg == p->overflow.raised.reg)
+		return 1;
+	if (reg < 32 || reg >= MAX_IOs + 32)
+		return 0;
+	avr_io_addr_t a = AVR_DATA_TO_IO(reg);
+	if (avr->io[a].w.c == avr_timer_write_observed)
+		return 1;	// hooked for another timer
+	if (avr->io[a].w.c || avr->io[a].w.param)
+		return 0;	// a muxed hook ahead of that handler would change what it sees
+	avr_register_io_write(avr, reg, avr_timer_write_observed, NULL);
+	return 1;
 }
 
 /* True if avr_raise_irq(irq, value) would neither notify nor change irq */
@@ -886,6 +1233,19 @@ avr_timer_reset(
 {
 	avr_timer_t * p = (avr_timer_t *)port;
 	avr_timer_cancel_all_cycle_timers(p->io.avr, p, 0);
+	p->comp_ocr_valid = 0;
+
+	// All modules are registered by now: hook the enable, flag and COM
+	// registers once, or keep this timer out of lazy scheduling.
+	if (p->lazy_state == AVR_TIMER_LAZY_UNHOOKED) {
+		int ok = avr_timer_watch_reg(p, p->overflow.enable.reg);
+		for (int compi = 0; compi < AVR_TIMER_COMP_COUNT && ok; compi++)
+			if (p->comp[compi].r_ocr)
+				ok = avr_timer_watch_reg(p, p->comp[compi].interrupt.enable.reg) &&
+					avr_timer_watch_reg(p, p->comp[compi].interrupt.raised.reg) &&
+					avr_timer_watch_reg(p, p->comp[compi].com.reg);
+		p->lazy_state = ok ? AVR_TIMER_LAZY_ENABLED : AVR_TIMER_LAZY_DISABLED;
+	}
 
 	// check to see if the comparators have a pin output. If they do,
 	// (try) to get the ioport corresponding IRQ and connect them

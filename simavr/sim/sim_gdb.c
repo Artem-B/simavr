@@ -1000,6 +1000,10 @@ avr_gdb_init(
 	// change default run behaviour to use the slightly slower versions
 	avr->run = avr_callback_run_gdb;
 	avr->sleep = avr_callback_sleep_gdb;
+	// gdb steps and stops on breakpoints one instruction per avr_run(), also
+	// when a crash starts it after run_avr raised run_cycle_limit
+	avr->run_cycle_limit = 1;
+	avr->run_cycle_count = 1;
 
 	return 0;
 

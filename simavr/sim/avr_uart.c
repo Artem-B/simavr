@@ -130,10 +130,9 @@ avr_uart_status_read(
 		// so here we introduce a usleep to make it a bit lighter
 		// on CPU and let data arrive
 		//
-		uint8_t ri = !avr_regbit_get(avr, p->rxen) || !avr_regbit_get(avr, p->rxc.raised);
-		uint8_t ti = !avr_regbit_get(avr, p->txen) || !avr_regbit_get(avr, p->txc.raised);
-
-		if (p->flags & AVR_UART_FLAG_POLL_SLEEP) {
+		if (unlikely(p->flags & AVR_UART_FLAG_POLL_SLEEP)) {
+			uint8_t ri = !avr_regbit_get(avr, p->rxen) || !avr_regbit_get(avr, p->rxc.raised);
+			uint8_t ti = !avr_regbit_get(avr, p->txen) || !avr_regbit_get(avr, p->txc.raised);
 
 			if (ri && ti)
 				usleep(1);
@@ -499,7 +498,9 @@ avr_uart_init(
 
 //	printf("%s UART%c UDR=%02x\n", __FUNCTION__, p->name, p->r_udr);
 
-	p->flags = AVR_UART_FLAG_POLL_SLEEP|AVR_UART_FLAG_STDIO;
+	// AVR_UART_FLAG_POLL_SLEEP is opt-in (AVR_IOCTL_UART_SET_FLAGS): its
+	// usleep() on every idle status poll throttles polling firmware.
+	p->flags = AVR_UART_FLAG_STDIO;
 
 	avr_register_io(avr, &p->io);
 	avr_register_vector(avr, &p->rxc);

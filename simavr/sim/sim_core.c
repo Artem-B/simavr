@@ -1676,6 +1676,13 @@ run_one_again:
 			new_pc = _avr_flash_wrap(avr, new_pc + o);
 			cycle++;
 			TRACE_JUMP();
+			// "rjmp .-2" with interrupts off: return now, so the run
+			// loop quits on this cycle (JMP_TO_SELF()) without spinning
+			// out the rest of run_cycle_count
+			if (unlikely(new_pc == avr->pc) && !avr->sreg[S_I]) {
+				avr->cycle += cycle;
+				return new_pc;
+			}
 		}	break;
 
 		case 0xd000: {	// RCALL -- 1101 kkkk kkkk kkkk

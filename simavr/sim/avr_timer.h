@@ -207,7 +207,25 @@ typedef struct avr_timer_t {
 	float			phase_accumulator;
 	uint64_t		tov_base;	// MCU cycle when the last overflow occured; when clocked externally holds external clock count
 	uint16_t		tov_top;	// current top value to calculate tnct
+
+	/*
+	 * Internal scheduling state. Keep new fields at the tail so the offsets
+	 * of the fields above do not change.
+	 */
+	uint8_t			cs_div_shift;	// shift count for cs_div_value (cs_div[cs])
+	uint8_t			lazy_state;	// AVR_TIMER_LAZY_*
+	uint8_t			tov_lazy;	// tov cycle timer stopped because overflows are unobservable
+	uint8_t			comp_armed;	// bit i: comp[i] runs as a periodic cycle timer
+	uint8_t			comp_ocr_valid;	// bit i: comp_ocr[i] holds the OCR value comp[i] uses
+	uint16_t		comp_ocr[AVR_TIMER_COMP_COUNT];
+	uint8_t			sched_gen;	// bumped when every cycle timer is cancelled
 } avr_timer_t;
+
+enum {
+	AVR_TIMER_LAZY_UNHOOKED = 0,
+	AVR_TIMER_LAZY_DISABLED = 1,
+	AVR_TIMER_LAZY_ENABLED  = 2,
+};
 
 void avr_timer_init(avr_t * avr, avr_timer_t * port);
 

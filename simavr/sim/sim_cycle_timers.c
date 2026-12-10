@@ -61,7 +61,10 @@ avr_cycle_timer_reset(
 		QUEUE(pool->timer_free, t);
 	}
 	avr->run_cycle_count = 1;
-	avr->run_cycle_limit = 1;
+	// keep a limit the application set (a watchdog reset runs this too); a
+	// new avr_t starts with 0
+	if (!avr->run_cycle_limit)
+		avr->run_cycle_limit = 1;
 }
 
 static avr_cycle_count_t
@@ -79,19 +82,39 @@ avr_cycle_timer_return_sleep_run_cycles_limited(
 	return(sleep_cycle_count);
 }
 
+/*
+ * No cycle timer is pending. A sleeping core keeps the historical
+ * DEFAULT_SLEEP_CYCLES sleep and run count. A running core has nothing that
+ * could cut its run short, so let it use the full run_cycle_limit instead of
+ * capping it at DEFAULT_SLEEP_CYCLES.
+ */
+static avr_cycle_count_t
+avr_cycle_timer_return_idle_run_cycles(
+	avr_t *avr)
+{
+	avr_cycle_count_t limit = avr->run_cycle_limit ? avr->run_cycle_limit : 1;
+
+	if (avr->state != cpu_Running && limit > DEFAULT_SLEEP_CYCLES)
+		limit = DEFAULT_SLEEP_CYCLES;
+	avr->run_cycle_count = limit;
+	return DEFAULT_SLEEP_CYCLES;
+}
+
 static void
 avr_cycle_timer_reset_sleep_run_cycles_limited(
 	avr_t *avr)
 {
 	avr_cycle_timer_pool_t * pool = &avr->cycle_timers;
-	avr_cycle_count_t sleep_cycle_count = DEFAULT_SLEEP_CYCLES;
+	avr_cycle_count_t sleep_cycle_count;
 
-	if(pool->timer) {
-		if(pool->timer->when > avr->cycle) {
-			sleep_cycle_count = pool->timer->when - avr->cycle;
-		} else {
-			sleep_cycle_count = 0;
-		}
+	if (!pool->timer) {
+		avr_cycle_timer_return_idle_run_cycles(avr);
+		return;
+	}
+	if(pool->timer->when > avr->cycle) {
+		sleep_cycle_count = pool->timer->when - avr->cycle;
+	} else {
+		sleep_cycle_count = 0;
 	}
 
 	avr_cycle_timer_return_sleep_run_cycles_limited(avr, sleep_cycle_count);
@@ -248,7 +271,7 @@ avr_cycle_timer_process(
 	} while (pool->timer);
 
 	// original behavior was to return 1000 cycles when no timers were present...
-	// run_cycles are bound to at least one cycle but no more than requested limit...
-	//	value passed here is returned unbounded, thus preserving original behavior.
-	return avr_cycle_timer_return_sleep_run_cycles_limited(avr, DEFAULT_SLEEP_CYCLES);
+	// a running core may now batch up to run_cycle_limit, see
+	// avr_cycle_timer_return_idle_run_cycles().
+	return avr_cycle_timer_return_idle_run_cycles(avr);
 }

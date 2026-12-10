@@ -1481,6 +1481,17 @@ op_out: {
 }
 
 op_rjmp:
+	/*
+	 * "rjmp .-2" with interrupts off: return after this one iteration, so
+	 * avr_callback_run_*() quits on this cycle (JMP_TO_SELF()) instead of
+	 * spinning out the rest of the batch.
+	 */
+	if (unlikely(ip->imm32 == (uint32_t)(ip - base)) && !sreg[S_I]) {
+		rem -= 2;
+		avr->pc = (uint32_t)(ip - base) << 1;
+		avr->cycle = end_cycle - (avr_cycle_count_t)rem;
+		return avr->pc;
+	}
 	DISPATCH_PURE(2, base + ip->imm32);
 
 op_rcall: {

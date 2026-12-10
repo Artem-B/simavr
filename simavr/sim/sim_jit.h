@@ -6,7 +6,7 @@
 	Optional portable SLJIT-based basic-block / superblock micro-JIT for simavr.
 	Enabled via SIMAVR_CORE=sljit when CONFIG_SIMAVR_TRACE is disabled.
 	Falls back cleanly to the interpreter for trace, GDB, SRAM tracepoints,
-	and unsupported/side-effecting opcodes (RETI, SLEEP, SPM, ELPM, etc.).
+	and unsupported/side-effecting opcodes (SLEEP, SPM, ELPM, etc.).
 
 	Copyright 2026 Artem Belevich <artemb@gmail.com>
 

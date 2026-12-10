@@ -260,6 +260,25 @@ static inline void emit_st_sreg_imm(jit_emit_t * e, uint8_t bit, uint8_t val) {
 	sljit_emit_op1(e->C, SLJIT_MOV32_U8, SLJIT_MEM1(REG_SREG), (sljit_sw)bit, SLJIT_IMM, val);
 }
 
+/*
+ * Jump taken if avr->interrupts.pending is non-empty, i.e.
+ * avr_has_pending_interrupts(avr) != 0 (clobbers t0, t1).
+ */
+typedef char jit_pending_cursor_size_check[
+	(sizeof(((avr_t *)0)->interrupts.pending.read) <= 2 &&
+	 sizeof(((avr_t *)0)->interrupts.pending.read) ==
+	 sizeof(((avr_t *)0)->interrupts.pending.write)) ? 1 : -1];
+
+static inline struct sljit_jump * emit_irq_pending_jump(jit_emit_t * e, sljit_s32 t0, sljit_s32 t1) {
+	sljit_s32 mv = (sizeof(((avr_t *)0)->interrupts.pending.read) == 1) ?
+		SLJIT_MOV32_U8 : SLJIT_MOV32_U16;
+	sljit_emit_op1(e->C, mv, t0, 0, SLJIT_MEM1(REG_AVR),
+				   (sljit_sw)offsetof(avr_t, interrupts.pending.read));
+	sljit_emit_op1(e->C, mv, t1, 0, SLJIT_MEM1(REG_AVR),
+				   (sljit_sw)offsetof(avr_t, interrupts.pending.write));
+	return sljit_emit_cmp(e->C, SLJIT_NOT_EQUAL | SLJIT_32, t0, 0, t1, 0);
+}
+
 static inline void emit_sreg_z(jit_emit_t * e, sljit_s32 reg, sljit_s32 tmp) {
 	sljit_emit_op2u(e->C, SLJIT_SUB32 | SLJIT_SET_Z, reg, 0, SLJIT_IMM, 0);
 	sljit_emit_op_flags(e->C, SLJIT_MOV32, tmp, 0, SLJIT_EQUAL);
@@ -575,10 +594,12 @@ enum {
 	JK_PUSH, JK_POP,
 	JK_IN_FAST, JK_OUT_FAST, JK_IN_IO, JK_OUT_IO, JK_IN_SREG, JK_OUT_SREG,
 	JK_CLI, JK_SEI, JK_SBI_FAST, JK_CBI_FAST, JK_SBI_IO, JK_CBI_IO, JK_WDR,
-	/* Terminators */
+	JK_LDS_IO, JK_STS_IO,
+	/* Terminators (must stay >= JK_RJMP, see is_terminator()) */
 	JK_RJMP, JK_JMP, JK_RCALL, JK_CALL, JK_RET, JK_IJMP, JK_ICALL,
 	JK_BRBS, JK_BRBC,
 	JK_SBRC, JK_SBRS, JK_SBIC_FAST, JK_SBIS_FAST, JK_CPSE,
+	JK_SBIC_IO, JK_SBIS_IO, JK_RETI,
 };
 
 typedef struct jins_t {
@@ -601,7 +622,8 @@ static inline int is_terminator(uint8_t kind) {
 
 static inline int is_io_helper_ins(uint8_t kind) {
 	return kind == JK_IN_IO || kind == JK_OUT_IO ||
-		   kind == JK_SBI_IO || kind == JK_CBI_IO || kind == JK_WDR;
+		   kind == JK_SBI_IO || kind == JK_CBI_IO || kind == JK_WDR ||
+		   kind == JK_LDS_IO || kind == JK_STS_IO;
 }
 
 static int decode_jins(avr_t * avr, avr_jit_state_t * jit, uint32_t w, jins_t * ins) {
@@ -744,6 +766,12 @@ static int decode_jins(avr_t * avr, avr_jit_state_t * jit, uint32_t w, jins_t * 
 				ins->cycles = 4;
 				return 1;
 			}
+			if (op == 0x9518) {
+				/* RETI: in-JIT helper preserves avr_interrupt_reti() IRQs and running stack */
+				ins->kind = JK_RETI;
+				ins->cycles = (uint8_t)(2 + avr->address_size);
+				return 1;
+			}
 			if (op == 0x9409) {
 				if (avr->address_size != 2) return 0;
 				ins->kind = JK_IJMP;
@@ -767,19 +795,55 @@ static int decode_jins(avr_t * avr, avr_jit_state_t * jit, uint32_t w, jins_t * 
 				return 1;
 			}
 			switch (op & 0xfe0f) {
-				case 0x9000:
+				case 0x9000: {
 					if (w + 1 >= jit->head.flash_words) return 0;
 					ins->kind = JK_LDS; ins->d = (op >> 4) & 0x1f;
 					ins->imm16 = read_flash16(avr, new_pc);
 					ins->words = 2; ins->cycles = 2;
-					return (ins->imm16 > avr->ioend && ins->imm16 <= avr->ramend);
-				case 0x9200:
+					uint16_t a = ins->imm16;
+					if (a > avr->ioend)
+						return a <= avr->ramend;
+					if (a < 32)
+						return 1;           /* GPR: plain data[] load (self-loop promotion skips this GPR) */
+					if (a >= MAX_IOs + 32)
+						return 0;           /* undefined IO hole (e.g. mega2560): interpreter */
+					if (a == R_SREG) {
+						/* Same as IN SREG (r.c is never consulted for SREG reads) */
+						ins->kind = JK_IN_SREG;
+						ins->reads = 0x7f;
+						return 1;
+					}
+					/* Same hook test as IN: only a read callback has side effects */
+					if (avr->io[AVR_DATA_TO_IO(a)].r.c)
+						ins->kind = JK_LDS_IO;
+					return 1;
+				}
+				case 0x9200: {
 					if (w + 1 >= jit->head.flash_words) return 0;
 					ins->kind = JK_STS; ins->d = (op >> 4) & 0x1f;
 					ins->imm16 = read_flash16(avr, new_pc);
 					ins->words = 2; ins->cycles = 2;
-					return (ins->imm16 > avr->ioend && ins->imm16 <= avr->ramend &&
-							(ins->imm16 >= MAX_IOs + 32 || !avr->io[AVR_DATA_TO_IO(ins->imm16)].irq));
+					uint16_t a = ins->imm16;
+					if (a > avr->ioend)
+						return (a <= avr->ramend &&
+								(a >= MAX_IOs + 32 || !avr->io[AVR_DATA_TO_IO(a)].irq));
+					if (a < 32)
+						return 1;           /* GPR: plain data[] store (self-loop promotion skips this GPR) */
+					if (a >= MAX_IOs + 32)
+						return 0;           /* undefined IO hole: interpreter logs an error */
+					avr_io_addr_t io = AVR_DATA_TO_IO(a);
+					if (a == R_SREG) {
+						/* Same as OUT SREG */
+						if (avr->io[io].w.c || avr->io[io].irq) return 0;
+						ins->kind = JK_OUT_SREG;
+						ins->writes = 0x7f;
+						return 1;
+					}
+					/* Same hook test as OUT */
+					if (avr->io[io].w.c || avr->io[io].irq)
+						ins->kind = JK_STS_IO;
+					return 1;
+				}
 				case 0x9004:
 				case 0x9005:
 					ins->kind = JK_LPM; ins->d = (op >> 4) & 0x1f;
@@ -866,8 +930,11 @@ static int decode_jins(avr_t * avr, avr_jit_state_t * jit, uint32_t w, jins_t * 
 				case 0x9900:
 				case 0x9b00: {
 					uint8_t io = ((op >> 3) & 0x1f) + 32;
-					if (avr->io[io - 32].r.c || w + 1 >= jit->head.flash_words) return 0;
-					ins->kind = (op & 0x0200) ? JK_SBIS_FAST : JK_SBIC_FAST;
+					if (w + 1 >= jit->head.flash_words) return 0;
+					if (avr->io[io - 32].r.c)
+						ins->kind = (op & 0x0200) ? JK_SBIS_IO : JK_SBIC_IO;
+					else
+						ins->kind = (op & 0x0200) ? JK_SBIS_FAST : JK_SBIC_FAST;
 					ins->r = io;
 					ins->d = 1 << (op & 0x7);
 					ins->imm16 = is_insn_32bit(avr, new_pc) ? 3 : 2;
@@ -1132,14 +1199,22 @@ static void emit_body_ins(jit_emit_t * e, avr_t * avr, avr_jit_state_t * jit,
 
 		case JK_OUT_SREG: {
 			emit_ld_gpr(e, SLJIT_R0, ins->d);
-			/* If (v & 0x80) && !sreg[S_I], exit to interpreter for 1-insn IRQ delay */
+			/*
+			 * I: 0 -> 1 with an interrupt pending: exit to the interpreter for
+			 * the exact 1-insn IRQ delay. With nothing pending the interpreter's
+			 * interrupt_state -1 countdown collapses to 0 at the next boundary,
+			 * so setting I in-JIT is equivalent (interrupt_state is 0 here).
+			 */
 			sljit_emit_op2u(e->C, SLJIT_AND32 | SLJIT_SET_Z, SLJIT_R0, 0, SLJIT_IMM, 0x80);
 			struct sljit_jump * j_unpack = sljit_emit_jump(e->C, SLJIT_EQUAL);
 			sljit_emit_op1(e->C, SLJIT_MOV32_U8, SLJIT_R1, 0, SLJIT_MEM1(REG_SREG), S_I);
-			struct sljit_jump * j_slow = sljit_emit_cmp(e->C, SLJIT_EQUAL | SLJIT_32, SLJIT_R1, 0, SLJIT_IMM, 0);
+			struct sljit_jump * j_was_on = sljit_emit_cmp(e->C, SLJIT_NOT_EQUAL | SLJIT_32, SLJIT_R1, 0, SLJIT_IMM, 0);
+			struct sljit_jump * j_slow = emit_irq_pending_jump(e, SLJIT_R1, SLJIT_R2);
 			record_side_exit(e, j_slow, cyc_so_far, ins->pc_word);
 
-			sljit_set_label(j_unpack, sljit_emit_label(e->C));
+			struct sljit_label * l_unpack = sljit_emit_label(e->C);
+			sljit_set_label(j_unpack, l_unpack);
+			sljit_set_label(j_was_on, l_unpack);
 			sljit_emit_op1(e->C, SLJIT_MOV32_U8, SLJIT_MEM1(REG_DATA), R_SREG, SLJIT_R0, 0);
 #if (defined SLJIT_64BIT_ARCHITECTURE && SLJIT_64BIT_ARCHITECTURE) && \
 	(defined SLJIT_LITTLE_ENDIAN && SLJIT_LITTLE_ENDIAN)
@@ -1170,10 +1245,20 @@ static void emit_body_ins(jit_emit_t * e, avr_t * avr, avr_jit_state_t * jit,
 			break;
 
 		case JK_SEI: {
+			/*
+			 * I already set: no-op. I clear with an interrupt pending: exit so the
+			 * interpreter runs SEI and provides the exact 1-insn IRQ delay.
+			 * I clear with nothing pending: the interpreter's interrupt_state -1
+			 * countdown would collapse to 0 at the next boundary (no cycle timer
+			 * can be due inside a block), so just set I and stay in the JIT.
+			 */
 			sljit_emit_op1(e->C, SLJIT_MOV32_U8, SLJIT_R0, 0, SLJIT_MEM1(REG_SREG), S_I);
-			struct sljit_jump * j_slow = sljit_emit_cmp(
-				e->C, SLJIT_EQUAL | SLJIT_32, SLJIT_R0, 0, SLJIT_IMM, 0);
+			struct sljit_jump * j_on = sljit_emit_cmp(
+				e->C, SLJIT_NOT_EQUAL | SLJIT_32, SLJIT_R0, 0, SLJIT_IMM, 0);
+			struct sljit_jump * j_slow = emit_irq_pending_jump(e, SLJIT_R0, SLJIT_R1);
 			record_side_exit(e, j_slow, cyc_so_far, ins->pc_word);
+			emit_st_sreg_imm(e, S_I, 1);
+			sljit_set_label(j_on, sljit_emit_label(e->C));
 		}	break;
 
 		case JK_ADD:
@@ -1601,26 +1686,75 @@ static inline avr_cycle_count_t jit_io_sync(avr_t * avr, sljit_uw pc_bytes, slji
 	return cur;
 }
 
+/* IN / LDS hooked read. packed: addr[15:0] | d[23:16] | insn_cyc[31:24] */
 static sljit_sw SLJIT_FUNC avr_jit_io_read(avr_t * avr, sljit_uw packed,
 										   sljit_uw pc_bytes, sljit_sw rem) {
 	uint16_t addr = (uint16_t)(packed & 0xffffu);
 	uint8_t d = (uint8_t)((packed >> 16) & 0xffu);
+	uint32_t cyc = (uint32_t)((packed >> 24) & 0xffu);
 	avr_cycle_count_t cur = jit_io_sync(avr, pc_bytes, rem);
 	avr_io_addr_t io = AVR_DATA_TO_IO(addr);
-	uint8_t v = avr->io[io].r.c(avr, addr, avr->io[io].r.param);
-	avr->data[addr] = v;
-	avr->data[d] = v;
-	return avr_jit_io_finish(avr, cur, rem, 1);
+	if (likely(avr->io[io].r.c))
+		avr->data[addr] = avr->io[io].r.c(avr, addr, avr->io[io].r.param);
+	avr->data[d] = avr->data[addr];
+	return avr_jit_io_finish(avr, cur, rem, cyc);
 }
 
+/* OUT / STS hooked write. packed: addr[15:0] | d[23:16] | insn_cyc[31:24] */
 static sljit_sw SLJIT_FUNC avr_jit_io_write(avr_t * avr, sljit_uw packed,
 											sljit_uw pc_bytes, sljit_sw rem) {
 	uint16_t addr = (uint16_t)(packed & 0xffffu);
 	uint8_t d = (uint8_t)((packed >> 16) & 0xffu);
+	uint32_t cyc = (uint32_t)((packed >> 24) & 0xffu);
 	uint8_t v = avr->data[d];
 	avr_cycle_count_t cur = jit_io_sync(avr, pc_bytes, rem);
 	jit_write_io_byte(avr, AVR_DATA_TO_IO(addr), addr, v);
-	return avr_jit_io_finish(avr, cur, rem, 1);
+	return avr_jit_io_finish(avr, cur, rem, cyc);
+}
+
+/*
+ * Hooked SBIC / SBIS. packed: addr[7:0] | mask[15:8] | skip_cyc[23:16] | is_sbis[24].
+ * Leaves the read value in data[addr] for the JIT to re-test the bit; charges
+ * 1 cycle (no skip) or skip_cyc (2 / 3) exactly like the interpreter.
+ */
+static sljit_sw SLJIT_FUNC avr_jit_io_skip(avr_t * avr, sljit_uw packed,
+										   sljit_uw pc_bytes, sljit_sw rem) {
+	uint16_t addr = (uint16_t)(packed & 0xffu);
+	uint8_t mask = (uint8_t)((packed >> 8) & 0xffu);
+	uint32_t skip_cyc = (uint32_t)((packed >> 16) & 0xffu);
+	int is_sbis = (int)((packed >> 24) & 1u);
+	avr_cycle_count_t cur = jit_io_sync(avr, pc_bytes, rem);
+	avr_io_addr_t io = AVR_DATA_TO_IO(addr);
+	if (likely(avr->io[io].r.c))
+		avr->data[addr] = avr->io[io].r.c(avr, addr, avr->io[io].r.param);
+	int bit = (avr->data[addr] & mask) != 0;
+	return avr_jit_io_finish(avr, cur, rem, (bit == is_sbis) ? skip_cyc : 1u);
+}
+
+/*
+ * RETI: same order as the interpreter (set I, avr_interrupt_reti() IRQs and
+ * running-stack pop, pop return address). Leaves the new PC in avr->pc.
+ *
+ * If I was clear, avr_sreg_set() leaves interrupt_state = -1, which makes the
+ * interpreter return to avr_callback_run_raw(); avr_service_interrupts() then
+ * collapses it to avr_has_pending_interrupts(). Collapse it here only when
+ * that outcome is certainly 0 and no cycle timer can be due at the RETI
+ * boundary (strictly before the deadline); otherwise keep -1 and force a JIT
+ * exit so the outer loop handles it exactly as before.
+ */
+static sljit_sw SLJIT_FUNC avr_jit_reti(avr_t * avr, sljit_uw packed,
+										sljit_uw pc_bytes, sljit_sw rem) {
+	(void)packed;
+	uint32_t cyc = 2u + avr->address_size;
+	avr_cycle_count_t cur = jit_io_sync(avr, pc_bytes, rem);
+	avr_sreg_set(avr, S_I, 1);
+	avr_interrupt_reti(avr);
+	avr->pc = _avr_pop_addr(avr);
+	if (avr->interrupt_state < 0 && avr->state == cpu_Running && avr->sreg[S_I] &&
+		avr->run_cycle_count > (avr_cycle_count_t)cyc &&
+		!avr_has_pending_interrupts(avr))
+		avr->interrupt_state = 0;
+	return avr_jit_io_finish(avr, cur, rem, cyc);
 }
 
 static sljit_sw SLJIT_FUNC avr_jit_io_rmw(avr_t * avr, sljit_uw packed,
@@ -1655,14 +1789,19 @@ static sljit_sw SLJIT_FUNC avr_jit_wdr(avr_t * avr, sljit_uw packed,
 	return avr_jit_io_finish(avr, cur, rem, 1);
 }
 
-static void emit_io_helper_call(jit_emit_t * e, sljit_sw fn_addr, uint32_t packed,
-								uint32_t pc_bytes, uint32_t tail_max_cyc, uint32_t next_word) {
+/* Call fn(avr, packed, pc_bytes, rem) and store the returned rem in REG_REM. */
+static void emit_io_call(jit_emit_t * e, sljit_sw fn_addr, uint32_t packed, uint32_t pc_bytes) {
 	sljit_emit_op1(e->C, SLJIT_MOV, SLJIT_R0, 0, REG_AVR, 0);
 	sljit_emit_op1(e->C, SLJIT_MOV, SLJIT_R1, 0, SLJIT_IMM, (sljit_sw)packed);
 	sljit_emit_op1(e->C, SLJIT_MOV, SLJIT_R2, 0, SLJIT_IMM, (sljit_sw)pc_bytes);
 	sljit_emit_op1(e->C, SLJIT_MOV, SLJIT_R3, 0, REG_REM, 0);
 	sljit_emit_icall(e->C, SLJIT_CALL, SLJIT_ARGS4(W, P, W, W, W), SLJIT_IMM, fn_addr);
 	sljit_emit_op1(e->C, SLJIT_MOV, REG_REM, 0, SLJIT_RETURN_REG, 0);
+}
+
+static void emit_io_helper_call(jit_emit_t * e, sljit_sw fn_addr, uint32_t packed,
+								uint32_t pc_bytes, uint32_t tail_max_cyc, uint32_t next_word) {
+	emit_io_call(e, fn_addr, packed, pc_bytes);
 
 	struct sljit_jump * j_cont = sljit_emit_cmp(
 		e->C, SLJIT_SIG_GREATER, REG_REM, 0, SLJIT_IMM, (sljit_sw)tail_max_cyc);
@@ -1696,22 +1835,26 @@ static void emit_body_seq(jit_emit_t * e, avr_t * avr, avr_jit_state_t * jit,
 			if (!hit_next_io)
 				seg_max += tail_after_seq_max_cyc;
 			uint32_t pc_b = seq[i].pc_word << 1;
-			if (seq[i].kind == JK_IN_IO) {
-				uint32_t packed = (uint32_t)seq[i].r | ((uint32_t)seq[i].d << 16);
+			uint32_t next_w = seq[i].pc_word + seq[i].words;
+			uint32_t cyc_b = (uint32_t)seq[i].cycles << 24;
+			if (seq[i].kind == JK_IN_IO || seq[i].kind == JK_LDS_IO) {
+				uint32_t addr = (seq[i].kind == JK_LDS_IO) ? seq[i].imm16 : seq[i].r;
+				uint32_t packed = addr | ((uint32_t)seq[i].d << 16) | cyc_b;
 				emit_io_helper_call(e, SLJIT_FUNC_ADDR(avr_jit_io_read),
-									packed, pc_b, seg_max, seq[i].pc_word + 1);
-			} else if (seq[i].kind == JK_OUT_IO) {
-				uint32_t packed = (uint32_t)seq[i].r | ((uint32_t)seq[i].d << 16);
+									packed, pc_b, seg_max, next_w);
+			} else if (seq[i].kind == JK_OUT_IO || seq[i].kind == JK_STS_IO) {
+				uint32_t addr = (seq[i].kind == JK_STS_IO) ? seq[i].imm16 : seq[i].r;
+				uint32_t packed = addr | ((uint32_t)seq[i].d << 16) | cyc_b;
 				emit_io_helper_call(e, SLJIT_FUNC_ADDR(avr_jit_io_write),
-									packed, pc_b, seg_max, seq[i].pc_word + 1);
+									packed, pc_b, seg_max, next_w);
 			} else if (seq[i].kind == JK_WDR) {
 				emit_io_helper_call(e, SLJIT_FUNC_ADDR(avr_jit_wdr),
-									0, pc_b, seg_max, seq[i].pc_word + 1);
+									0, pc_b, seg_max, next_w);
 			} else {
 				uint32_t is_sbi = (seq[i].kind == JK_SBI_IO) ? 1u : 0u;
 				uint32_t packed = (uint32_t)seq[i].r | ((uint32_t)seq[i].imm16 << 16) | (is_sbi << 24);
 				emit_io_helper_call(e, SLJIT_FUNC_ADDR(avr_jit_io_rmw),
-									packed, pc_b, seg_max, seq[i].pc_word + 1);
+									packed, pc_b, seg_max, next_w);
 			}
 			cyc_so_far = 0;
 			continue;
@@ -1995,6 +2138,41 @@ static void emit_term(jit_emit_t * e, avr_t * avr, avr_jit_state_t * jit,
 				emit_sub_rem(e, (int32_t)(cyc_so_far + term->imm16));
 				emit_jump_target(e, jit, work, work_tail, term->pc_word + term->imm16);
 			}
+		}	break;
+
+		case JK_SBIC_IO:
+		case JK_SBIS_IO: {
+			/*
+			 * Hooked read: the helper calls r.c, stores the value in data[io]
+			 * and charges 1 / 2 / 3 cycles. A forced exit returns rem = 0, which
+			 * every jump target's entry guard / exit stub turns into an exit at
+			 * the correct (skip-dependent) word.
+			 */
+			int is_set = (term->kind == JK_SBIS_IO);
+			uint32_t packed = (uint32_t)term->r | ((uint32_t)term->d << 8) |
+							  ((uint32_t)term->imm16 << 16) | ((uint32_t)is_set << 24);
+			emit_sub_rem(e, (int32_t)cyc_so_far);
+			emit_io_call(e, SLJIT_FUNC_ADDR(avr_jit_io_skip), packed, term->pc_word << 1);
+			sljit_emit_op1(e->C, SLJIT_MOV32_U8, SLJIT_R0, 0, SLJIT_MEM1(REG_DATA), term->r);
+			sljit_emit_op2u(e->C, SLJIT_AND32 | SLJIT_SET_Z, SLJIT_R0, 0, SLJIT_IMM, term->d);
+			struct sljit_jump * j_skip = sljit_emit_jump(e->C, is_set ? SLJIT_NOT_EQUAL : SLJIT_EQUAL);
+			emit_jump_target(e, jit, work, work_tail, term->pc_word + 1);
+			sljit_set_label(j_skip, sljit_emit_label(e->C));
+			emit_jump_target(e, jit, work, work_tail, term->pc_word + term->imm16);
+		}	break;
+
+		case JK_RETI: {
+			emit_sub_rem(e, (int32_t)cyc_so_far);
+			emit_io_call(e, SLJIT_FUNC_ADDR(avr_jit_reti), 0, term->pc_word << 1);
+			sljit_emit_op1(e->C, SLJIT_MOV_U32, SLJIT_R0, 0,
+						   SLJIT_MEM1(REG_AVR), (sljit_sw)offsetof(avr_t, pc));
+			sljit_emit_op2(e->C, SLJIT_LSHR, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_IMM, 1);
+			/*
+			 * No rem check needed: every compiled block's entry guard exits when
+			 * rem <= its cycle budget (>= 1), so a forced exit (rem = 0) leaves at
+			 * the popped PC; an uncompiled / out-of-range target exits too.
+			 */
+			emit_indirect_dispatch(e, jit->head.flash_words);
 		}	break;
 
 		case JK_CPSE: {
@@ -2283,9 +2461,18 @@ static void compile_block(avr_t * avr, avr_jit_state_t * jit, jit_emit_t * e,
 						case JK_INC: case JK_DEC: case JK_ASR: case JK_LSR: case JK_ROR:
 						case JK_BLD:
 							acc[x->d] += 2; gpr_written_mask |= (1u << x->d); break;
-						case JK_LDI: case JK_LDS: case JK_IN_FAST: case JK_IN_SREG:
+						case JK_LDS:
+						case JK_STS:
+							/* LDS/STS of a GPR address: keep that GPR in data[] */
+							if (x->imm16 < 32)
+								forb |= (1u << x->imm16);
+							acc[x->d]++;
+							if (x->kind == JK_LDS)
+								gpr_written_mask |= (1u << x->d);
+							break;
+						case JK_LDI: case JK_IN_FAST: case JK_IN_SREG:
 							acc[x->d]++; gpr_written_mask |= (1u << x->d); break;
-						case JK_BST: case JK_STS: case JK_OUT_FAST:
+						case JK_BST: case JK_OUT_FAST:
 							acc[x->d]++; break;
 						case JK_ADIW: case JK_SBIW:
 							forb |= (3u << x->d); break;
